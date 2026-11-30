@@ -226,7 +226,9 @@ def _resolve_scheduler_steps(
     optimizer steps: divided by ``gradient_accumulation_steps``), so the LR
     decays over the same horizon ``max_steps`` stops the loop at.
     """
-    default_total_steps = (config.num_epochs * train_loader_len) // max(config.gradient_accumulation_steps, 1)
+    default_total_steps = (config.num_epochs * train_loader_len) // max(
+        config.gradient_accumulation_steps, 1
+    )
     scheduler_total_steps = (
         config.scheduler_total_steps
         if config.scheduler_total_steps is not None
@@ -298,7 +300,9 @@ class Trainer:
     def _loader_state_path(self, epoch: int) -> Path:
         # Streaming loader state (consumed-record bitmap) is per-rank, so each
         # rank snapshots its own file next to the rank-0 training state.
-        return self.checkpointer.path / str(epoch) / f"loader_state_rank{self.rank}.json"
+        return (
+            self.checkpointer.path / str(epoch) / f"loader_state_rank{self.rank}.json"
+        )
 
     def _save_training_state(self, epoch: int, local_step: int) -> None:
         if not self.is_distributed or dist.get_rank() == 0:
@@ -464,9 +468,7 @@ class Trainer:
                 # bitmap (no-op for torch loaders, which have no state_dict).
                 # A mid-epoch bitmap prunes already-trained records; an
                 # end-of-epoch one is cleared by the next set_epoch anyway.
-                load_loader_state = getattr(
-                    self.train_loader, "load_state_dict", None
-                )
+                load_loader_state = getattr(self.train_loader, "load_state_dict", None)
                 if callable(load_loader_state):
                     loader_state = self._load_loader_state()
                     if loader_state:
@@ -552,11 +554,23 @@ class Trainer:
                     f"{type(self.model).__name__} does not support "
                     "gradient checkpointing"
                 )
-            self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+            self.model.gradient_checkpointing_enable(
+                gradient_checkpointing_kwargs={"use_reentrant": False}
+            )
             root_logger.info("Gradient checkpointing enabled")
-            _n_has = sum(1 for _m in self.model.modules() if hasattr(_m, "gradient_checkpointing"))
-            _n_on = sum(1 for _m in self.model.modules() if getattr(_m, "gradient_checkpointing", False))
-            root_logger.info("GCL_PROBE_TRAINER: has_attr=%d enabled=%d" % (_n_has, _n_on))
+            _n_has = sum(
+                1
+                for _m in self.model.modules()
+                if hasattr(_m, "gradient_checkpointing")
+            )
+            _n_on = sum(
+                1
+                for _m in self.model.modules()
+                if getattr(_m, "gradient_checkpointing", False)
+            )
+            root_logger.info(
+                "GCL_PROBE_TRAINER: has_attr=%d enabled=%d" % (_n_has, _n_on)
+            )
 
         load_checkpoint = (
             self.resume_from_checkpoint and self.checkpointer.previous_epoch != -1
@@ -800,7 +814,9 @@ class Trainer:
             timer.mark("fwd")
 
             grad_accum = self.config.gradient_accumulation_steps
-            is_sync_step = (local_step_rel % grad_accum == 0) or (local_step_rel == num_steps)
+            is_sync_step = (local_step_rel % grad_accum == 0) or (
+                local_step_rel == num_steps
+            )
             sync_context = nullcontext() if is_sync_step else self.model.no_sync()  # type: ignore[operator]
 
             with sync_context:
@@ -867,6 +883,12 @@ class Trainer:
                     extra={"step": self.global_step},
                 )
             self.global_step += 1
+            try:  # HOSTCENSUS probe (read-only, node-leader ranks, every 5 steps)
+                from speculators.train.hostcensus import host_census_probe
+
+                host_census_probe(self, self.global_step)
+            except Exception:  # noqa: BLE001, S110
+                pass
             if step_callback is not None:
                 step_callback()
 
