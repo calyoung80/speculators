@@ -64,6 +64,23 @@ logger = logging.getLogger(__name__)
 # ``in_flight_batches`` and the vLLM service rate.
 DEFAULT_YIELD_QUEUE_DEPTH = 4
 
+# r9 (2026-11-27): recycle the streaming fetch pool too.
+#
+# Each mooncake ``get_into`` (VllmHiddenStatesSource.load_generated ->
+# transfer.get_generated) can strand one payload-sized anonymous mapping in
+# the engine's native layer; the engine only returns those mappings after
+# the calling threads exit and a fresh event loop is created and closed
+# (probes E/O1/M/N on s96 -- see the r8 note in hidden_states_source.py;
+# dropping or closing the engine object does NOT free them).
+#
+# The torch path already recycles via get_batch's ``finally`` (r8). The
+# streaming path drove the same get_into on long-lived fetch threads and
+# never recycled: stranded 6.34G-class segments at a net 0.03-0.05
+# GB/min/rank (node slope 0.8-1.8 GB/min, host walls every 4-8h; HOSTCENSUS
+# + smaps needle evidence, 2026-11-27). Recycle every N closed batches at a
+# pipeline-drained moment; 10 aligns with the i10 checkpoint cadence.
+FETCH_RECYCLE_BATCHES = int(os.environ.get("SPECULATORS_FETCH_RECYCLE_BATCHES", "10"))
+
 _SENTINEL = object()
 
 
@@ -183,9 +200,7 @@ class StreamingDataLoader:
         if not (0 <= rank < max(world_size, 1)):
             raise ValueError(f"rank {rank} out of range for world_size {world_size}")
         if on_missing not in ("generate", "skip", "warn", "raise"):
-            raise ValueError(
-                "on_missing must be one of generate/skip/warn/raise"
-            )
+            raise ValueError("on_missing must be one of generate/skip/warn/raise")
 
         self.dataset = dataset
         self.source = source
@@ -225,6 +240,8 @@ class StreamingDataLoader:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
         self._fetch_executor: ThreadPoolExecutor | None = None
+        self._device_index: int | None = None  # r9: kept for pool rebuilds
+        self._batches_since_recycle = 0  # r9: closed-batch recycle counter
         self._queue: Queue = Queue(maxsize=yield_queue_depth)
         self._closed = False
         self._iterating = False
@@ -264,7 +281,9 @@ class StreamingDataLoader:
 
     def __iter__(self) -> Iterator[BatchType]:
         if self._iterating:
-            raise RuntimeError("StreamingDataLoader does not support re-entrant iteration")
+            raise RuntimeError(
+                "StreamingDataLoader does not support re-entrant iteration"
+            )
         return self._iterate()
 
     def _iterate(self) -> Iterator[BatchType]:
@@ -284,11 +303,12 @@ class StreamingDataLoader:
                     _device_index = torch.accelerator.current_device_index()
             except Exception:
                 pass
+            self._device_index = _device_index  # r9: visible to pool rebuilds
 
             self._fetch_executor = ThreadPoolExecutor(
                 max_workers=self.fetch_workers,
                 thread_name_prefix="speculators-streaming-fetch",
-                initializer=lambda: ensure_thread_context(_device_index),
+                initializer=lambda: ensure_thread_context(self._device_index),
             )
             self._queue = Queue(maxsize=self.yield_queue_depth)
             self._loop = asyncio.new_event_loop()
@@ -306,9 +326,7 @@ class StreamingDataLoader:
                         item = self._queue.get(timeout=1.0)
                     except Empty:
                         if self._thread is not None and not self._thread.is_alive():
-                            raise RuntimeError(
-                                "streaming loader worker thread died"
-                            )
+                            raise RuntimeError("streaming loader worker thread died")
                         continue
                     if item is _SENTINEL:
                         if self._pipeline_error is not None:
@@ -414,9 +432,7 @@ class StreamingDataLoader:
                 outstanding[batch_id] = len(indices)
                 for index in indices:
                     record = self.dataset.records[index]
-                    task = asyncio.create_task(
-                        self._generate(index, record, batch_id)
-                    )
+                    task = asyncio.create_task(self._generate(index, record, batch_id))
                     pending.add(task)
                     task_batch[task] = batch_id
 
@@ -455,9 +471,23 @@ class StreamingDataLoader:
             for future in fetches:
                 if future.done():
                     fetch_pending -= 1
+                    self._batches_since_recycle += 1  # r9
                     if future.exception() is not None:
                         future.result()
             fetches = [future for future in fetches if not future.done()]
+            # r9.2: return stranded mooncake receive mappings. Gate is
+            # the closed-batch counter only: both drain conditions
+            # self-locked in steady state (the next fetch is submitted
+            # the instant a batch closes, so fetch_pending == 0 never
+            # holds while transfers are slower than generation). Safety
+            # comes from old_pool.shutdown(wait=True) inside the recycle:
+            # every in-flight fetch completes before its thread retires,
+            # and the replacement pool is installed first, so new
+            # submissions never see a dead executor. Cost: the loop
+            # thread blocks until in-flight transfers drain (a short
+            # pipeline bubble every FETCH_RECYCLE_BATCHES batches).
+            if self._batches_since_recycle >= FETCH_RECYCLE_BATCHES:
+                self._recycle_fetch_pool()
 
         final = packer.flush()
         if final is not None:
@@ -465,6 +495,31 @@ class StreamingDataLoader:
             fetch_pending += 1
         for future in fetches:
             future.result()
+
+    def _recycle_fetch_pool(self) -> None:
+        """r9: retire the fetch threads and do the fresh-loop dance.
+
+        Mirror of r8's torch-path recycle (hidden_states_source.py), which
+        the s96 probes showed is the only way the mooncake engine returns
+        receive mappings stranded by ``get_into``: the calling threads must
+        exit and a fresh event loop must be created and closed. Must run on
+        the loop thread (r9.2: no drain precondition; the shutdown(wait=True)
+        below completes any in-flight fetch before its thread retires). Cost is
+        thread churn only (4 threads); recreated threads re-bind the NPU
+        context via the initializer. The new pool is installed before the old
+        one shuts down, so ``_submit_fetch`` never observes a None executor.
+        """
+        old_pool = self._fetch_executor
+        self._fetch_executor = ThreadPoolExecutor(
+            max_workers=self.fetch_workers,
+            thread_name_prefix="speculators-streaming-fetch",
+            initializer=lambda: ensure_thread_context(self._device_index),
+        )
+        if old_pool is not None:
+            old_pool.shutdown(wait=True)
+        loop = asyncio.new_event_loop()
+        loop.close()
+        self._batches_since_recycle = 0
 
     def _send_batches(self, window: list[int]) -> list[list[int]]:
         """Split the slice into send batches by maximal token prefix.
@@ -519,14 +574,17 @@ class StreamingDataLoader:
                 raise
             if self.on_missing == "warn":
                 logger.warning(
-                    "Streaming generation failed for storage index %s: %r; "
-                    "skipping",
+                    "Streaming generation failed for storage index %s: %r; skipping",
                     record.storage_index,
                     exc,
                 )
-            return index, record, SampleUnavailable(
-                reason=f"Streaming generation failed: {exc!r}",
-                counts_as_failure=True,
+            return (
+                index,
+                record,
+                SampleUnavailable(
+                    reason=f"Streaming generation failed: {exc!r}",
+                    counts_as_failure=True,
+                ),
             )
         return index, record, receipt
 
@@ -566,8 +624,7 @@ class StreamingDataLoader:
                         raise
                     if self.on_missing in ("warn", "generate") and attempt == attempts:
                         logger.warning(
-                            "Streaming fetch failed for handle %s: %r; "
-                            "skipping sample",
+                            "Streaming fetch failed for handle %s: %r; skipping sample",
                             entry.receipt.handle,
                             exc,
                         )
