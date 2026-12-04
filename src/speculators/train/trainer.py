@@ -1,3 +1,5 @@
+
+from __future__ import annotations
 import json
 import logging
 import time
@@ -205,6 +207,9 @@ class TrainerConfig(NamedTuple):
     fsdp_shard: bool = False
     fsdp_replicate_frozen: bool = False
     gradient_checkpointing: bool = False
+    freeze_routed_experts: bool = False
+    sp_size: int = 1
+    skip_grad_clip: bool = False
     max_steps: int | None = None
     gradient_accumulation_steps: int = 1
 
@@ -440,6 +445,19 @@ class Trainer:
 
         # Must run before wrapping or checkpoint load; both read the dtype
         # the parameters already have.
+        # Freeze routed experts BEFORE precast/wrap (glm_mtp): keeps the
+        # 8.69B head from being cast fp32 (the first DDP attempt OOMed on
+        # exactly that). Frozen params then follow the branch's native
+        # replicate_frozen / precast route.
+        if getattr(self.config, "freeze_routed_experts", False) and hasattr(
+            self.model, "decoder_layer"
+        ):
+            self.model.decoder_layer.mlp.experts.requires_grad_(False)
+            print(
+                "freeze_routed_experts: pinned expert tensors (setup_model)",
+                flush=True,
+            )
+
         self._precast_frozen_linear_weights()
 
         # Enable gradient checkpointing BEFORE FSDP/DDP wrapping to save
@@ -534,7 +552,12 @@ class Trainer:
             dist.barrier()
 
         # DDP constructor broadcasts rank 0's params to all ranks
-        self.model = DistributedDataParallel(self.model)  # type: ignore[assignment]
+        # SP chunks with zero masked rows skip the CE/lm_head path; those
+        # params get no autograd hook on that rank, so DDP buckets would
+        # never complete without this.
+        self.model = DistributedDataParallel(
+            self.model, find_unused_parameters=False
+        )  # type: ignore[assignment]
 
     def setup_optimizer(self):
         # Setup optimizer(s). The "muon" option returns two optimizers (Muon for the
@@ -693,7 +716,7 @@ class Trainer:
                 self.device_type, dtype=self.config.hidden_states_dtype
             ):
                 timer.mark("fetch")
-                _draft_tokens, loss, metrics = self.model(
+            _draft_tokens, loss, metrics = self.model(
                     **gpu_batch, **(self.config.train_call_kwargs or {})
                 )
 
@@ -707,11 +730,14 @@ class Trainer:
                 scaled_loss = loss / grad_accum
                 scaled_loss.backward()
 
+
             if not is_sync_step:
                 t_before_fetch = time.perf_counter()
                 continue
 
-            torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
+            # SP gradient aggregation is covered by FSDP's world-group reduce-scatter.
+            if not getattr(self.config, "skip_grad_clip", False):
+                torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
 
             metrics["error_records_sum"] = torch.full(
                 (), batch["error_records"], dtype=torch.float32, device=loss.device
@@ -900,8 +926,31 @@ class Trainer:
         if self.config.save_best:
             self.checkpointer.cleanup_keep_only_best(best_epoch=epoch)
 
+    # Models that shard internally (glm_mtp/dflash) set this False;
+    # split-mode models (eagle3/peagle) get trainer-side sharding.
+    _sp_splits_batch = False
+
+    def _setup_sequence_parallel(self) -> None:
+        """Initialize SP/DP process groups from config (idempotent)."""
+        import torch.distributed as dist
+
+        from speculators.train.distributed import (
+            _init_sp_process_groups,
+            get_sp_size,
+        )
+
+        if self.config.sp_size > 1:
+            if not dist.is_available() or not dist.is_initialized():
+                raise RuntimeError("--sp-size > 1 requires torchrun-launched ranks")
+            _init_sp_process_groups(
+                dist.get_rank(), dist.get_world_size(), self.config.sp_size
+            )
+            print(f"sequence parallel: sp_size={get_sp_size()}", flush=True)
+
+
     @with_graceful_shutdown()
     def run_training(self):
+        self._setup_sequence_parallel()
         n_epochs = self.config.num_epochs
         for epoch in range(self.current_epoch, n_epochs):
             root_logger.info(f"Training epoch {epoch + 1}/{n_epochs} started")

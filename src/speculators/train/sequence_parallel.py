@@ -79,6 +79,8 @@ _MASK_CHUNK = int(os.environ.get("SPECULATORS_SP_MASK_CHUNK", "1024"))
 # ---------------------------------------------------------------------------
 
 
+
+
 @torch.library.custom_op("speculators::all_to_all_sp", mutates_args=())
 def all_to_all_sp(
     input_tensor: torch.Tensor,
@@ -178,7 +180,7 @@ def _all_to_all_sp_fake(
     return input_tensor.new_empty(shape)
 
 
-def _all_to_all_sp_setup(ctx, inputs, _output) -> None:
+def _all_to_all_sp_setup(ctx, inputs, output=None) -> None:
     input_tensor, scatter_dim, gather_dim = inputs
     ndim = input_tensor.ndim
     ctx.scatter_dim = scatter_dim % ndim
@@ -767,3 +769,28 @@ class _StreamingSDPAFn(torch.autograd.Function):
             None,
             None,
         )
+
+
+def reduce_sp_gradients(model: torch.nn.Module) -> None:
+    """All-reduce gradients across the SP group (before optimizer step).
+
+    Each SP rank's backward produced gradients for its own sequence chunk;
+    the full gradient is the sum over chunks. No-op when sp_size <= 1.
+
+    FSDP note: FSDP's own reduce-scatter runs on the DP mesh; this SP-group
+    reduction must happen BEFORE it, i.e. call this right after backward
+    and before clipping/step. With DTensor grads, all_reduce on the raw
+    .data of each grad keeps the op on plain tensors.
+    """
+    from speculators.train.distributed import get_sp_group, get_sp_size  # noqa: PLC0415
+
+    if get_sp_size() <= 1:
+        return
+    sp_group = get_sp_group()
+    if sp_group is None or not torch.distributed.is_initialized():
+        return
+    for p in model.parameters():
+        if p.grad is not None:
+            g = p.grad
+            data = g._local_tensor if hasattr(g, "_local_tensor") else g.data
+            torch.distributed.all_reduce(data, group=sp_group)

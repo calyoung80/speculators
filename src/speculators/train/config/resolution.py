@@ -98,7 +98,7 @@ _ALGORITHM_GROUP_USERS: dict[str, frozenset[str]] = {
     "dspark": frozenset({"dspark"}),
     "xpress": frozenset({"xpress"}),
     "peagle": frozenset({"peagle"}),
-    "mtp": frozenset({"mtp"}),
+    "mtp": frozenset({"mtp", "glm_mtp"}),
 }
 
 
@@ -334,7 +334,7 @@ def _validate_draft_init(cfg: TrainConfig, provided: set[str]) -> None:
             "over all other model-definition options, so these conflict with it",
         )
         return
-    if cfg.speculator_type == "mtp":
+    if cfg.speculator_type in ("mtp", "glm_mtp"):
         _reject_conflicts(
             with_draft_config,
             "--speculator-type mtp reuses the verifier's decoder config, so these "

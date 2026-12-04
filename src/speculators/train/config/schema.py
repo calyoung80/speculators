@@ -475,6 +475,26 @@ class TrainerArgs(_Group):
         "activation memory at the cost of ~30-50 percent slower backward. "
         "Recommended for 32K+ sequence lengths or large max_anchors.",
     )
+    sp_size: int = Field(
+        default=1,
+        ge=1,
+        description="Sequence-parallel degree: ranks sharing one sample's "
+        "sequence (contiguous SP groups; DP groups are strided). Activations "
+        "shrink to 1/sp_size; attention runs head-sharded over the full "
+        "sequence (Ulysses). 1 = disabled.",
+    )
+    skip_grad_clip: bool = Field(
+        default=False,
+        description="Skip gradient clipping (debug: clip_grad_norm_ on FSDP "
+        "DTensor grads can deadlock the world-mesh reduce under SP).",
+    )
+    freeze_routed_experts: bool = Field(
+        default=False,
+        description="glm_mtp only: freeze the 288 routed experts (7.25B params, "
+        "82% of the head) with requires_grad_(False). No gradients, optimizer "
+        "state, or FSDP unsharded-grad buffers for them -- the biggest memory "
+        "lever when the full 8.6B head does not fit on one device.",
+    )
     max_steps: int | None = Field(
         default=None,
         ge=1,
@@ -681,6 +701,25 @@ class MTPArgs(_Group):
         description="Exponential decay factor for MTP step weights; higher weights "
         "earlier prediction steps more. Only used with MTP.",
     )
+    hsm: bool = Field(
+        default=False,
+        description="MTP: enable hidden-state mixing for training. At each hop "
+        "k >= 2 the hidden-state input is drawn per token from {the chain's own "
+        "previous output, the teacher-aligned verifier state at offset k-1}, "
+        "regularizing deep hops against the train/serve mismatch. Serving is "
+        "unaffected (train/val forward only).",
+    )
+    hsm_schedule: str = Field(
+        default="unif",
+        description="MTP HSM per-hop P(own) schedule: 'unif' = (k-1)/k "
+        "(uniform-history marginal), 'esr' = cumulative sparse_replace dilution, "
+        "'const' = fixed hsm_p_own.",
+    )
+    hsm_p_own: float = Field(
+        default=1.0,
+        description="MTP HSM constant P(own) for schedule='const'; ignored for "
+        "'unif'/'esr'.",
+    )
 
 
 # Group attribute name -> group model. Order defines both the flatten() key order
@@ -796,7 +835,7 @@ class TrainConfig(BaseSettings):
     speculator_type: str = Field(
         default="eagle3",
         description="Type of speculator model to train "
-        "(eagle3, dflash, dflash2, dspark, xpress, peagle, mtp).",
+        "(eagle3, dflash, dflash2, dspark, xpress, peagle, mtp, glm_mtp).",
     )
     dry_run: bool = Field(
         default=False,

@@ -560,25 +560,41 @@ def build_draft_model(
             )
         # _attn_implementation is never serialized by HF configs, so re-apply
         # the CLI selection before construction -- mirroring from_training_args.
-        config = model_class.config_class.from_pretrained(args.from_pretrained)
-        config.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
+        # MTP/glm_mtp are skipped: their from_training_args never sets the
+        # field and their __init__ resolves their own default ("sdpa") when
+        # it is absent (their pydantic config has no transformer_layer_config).
+        if args.speculator_type not in ("mtp", "glm_mtp"):
+            config = model_class.config_class.from_pretrained(args.from_pretrained)
+            config.transformer_layer_config._attn_implementation = args.draft_attn_impl  # noqa: SLF001
+            return model_class.from_pretrained(
+                args.from_pretrained,
+                config=config,
+                t2d=t2d,
+                d2t=d2t,
+                verifier=args.verifier_name_or_path,
+            )
         return model_class.from_pretrained(
             args.from_pretrained,
-            config=config,
             t2d=t2d,
             d2t=d2t,
             verifier=args.verifier_name_or_path,
         )
 
-    if args.speculator_type == "mtp":
+    if args.speculator_type in ("mtp", "glm_mtp"):
         # MTP uses the verifier's own decoder config as the draft
         # transformer_layer_config and extracts the native MTP head weights from
         # the verifier; the decoder-shaping flags and --draft-config do not apply,
         # and there is no draft mask token to resolve.
-        transformer_layer_config = get_verifier_config(
-            args.verifier_name_or_path,
-            trust_remote_code=getattr(args, "trust_remote_code", False),
-        )
+        if args.speculator_type == "mtp":
+            transformer_layer_config = get_verifier_config(
+                args.verifier_name_or_path,
+                trust_remote_code=getattr(args, "trust_remote_code", False),
+            )
+        else:
+            # glm_mtp reads the verifier config.json directly (glm5_next is
+            # not in AutoConfig's registry); from_training_args ignores the
+            # PretrainedConfig argument.
+            transformer_layer_config = None
     else:
         if args.draft_config:
             transformer_layer_config = load_draft_transformer_layer_config(
@@ -668,7 +684,7 @@ def main(cfg: TrainConfig):  # noqa: C901
 
     hidden_states_dtype = getattr(torch, args.hidden_states_dtype)
 
-    if args.speculator_type == "mtp":
+    if args.speculator_type in ("mtp", "glm_mtp"):
         # MTP reuses the verifier's own decoder as the draft and extracts the
         # native MTP head weights from the verifier, so there are no vocab
         # mappings or draft mask token to resolve from the CLI. This works both
@@ -680,7 +696,7 @@ def main(cfg: TrainConfig):  # noqa: C901
     else:
         d2t, t2d, draft_vocab_size = parse_vocab_mappings(args)
 
-        if args.full_attention_indices and args.speculator_type == "mtp":
+        if args.full_attention_indices and args.speculator_type in ("mtp", "glm_mtp"):
             raise ValueError(
                 "--full-attention-indices is not supported for mtp draft models."
             )
@@ -699,7 +715,7 @@ def main(cfg: TrainConfig):  # noqa: C901
     # Get target layer IDs from the model (resolved at model level)
     num_target_layers = len(draft_model.target_layer_ids)  # type: ignore[arg-type]
 
-    if args.speculator_type == "mtp":
+    if args.speculator_type in ("mtp", "glm_mtp"):
         args.num_speculative_steps = draft_model.config.num_speculative_steps
 
     # Dry-run: persist an initialized checkpoint and exit before training so the
@@ -730,6 +746,7 @@ def main(cfg: TrainConfig):  # noqa: C901
         "eagle3": shift_batch,
         "peagle": shift_batch,
         "mtp": shift_batch_mtp,
+        "glm_mtp": shift_batch_mtp,
     }
     preprocess = preprocess_fns.get(args.speculator_type)
 
@@ -798,6 +815,8 @@ def main(cfg: TrainConfig):  # noqa: C901
         fsdp_shard=args.fsdp_shard,
         fsdp_replicate_frozen=args.fsdp_replicate_frozen,
         gradient_checkpointing=args.gradient_checkpointing,
+        freeze_routed_experts=args.freeze_routed_experts,
+        sp_size=args.sp_size,
         max_steps=args.max_steps,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
     )
