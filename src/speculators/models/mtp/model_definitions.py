@@ -203,3 +203,24 @@ if "qwen3_5_moe_text" in base_components.model_classes:
     mtp_model_classes["qwen3_5_moe_text"] = base_components.override_components(
         "qwen3_5_moe_text", first_layer_class=Qwen35MoeMTPLayer
     )
+
+
+# --- GLM-5.2 (glm_moe_dsa) native MTP support (coverage case GLM-5.2/mtp) ---
+from transformers.models.glm_moe_dsa.modeling_glm_moe_dsa import (  # noqa: E402
+    GlmMoeDsaDecoderLayer,
+    GlmMoeDsaRMSNorm,
+    GlmMoeDsaRotaryEmbedding,
+)
+
+base_components.model_classes["glm_moe_dsa"] = base_components.ModelComponents(
+    GlmMoeDsaDecoderLayer,
+    GlmMoeDsaDecoderLayer,
+    GlmMoeDsaRMSNorm,
+    GlmMoeDsaRotaryEmbedding,
+)
+GlmMoeDsaMTPLayer = _create_mtp_layer_class(
+    "GlmMoeDsaMTPLayer", GlmMoeDsaDecoderLayer, GlmMoeDsaRMSNorm
+)
+mtp_model_classes["glm_moe_dsa"] = base_components.override_components(
+    "glm_moe_dsa", first_layer_class=GlmMoeDsaMTPLayer
+)

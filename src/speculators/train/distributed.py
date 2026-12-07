@@ -13,7 +13,7 @@ import os
 import torch
 import torch.distributed as dist
 from torch.distributed import ProcessGroup
-from torch.distributed.fsdp import MixedPrecisionPolicy, fully_shard
+from torch.distributed.fsdp import CPUOffloadPolicy, MixedPrecisionPolicy, fully_shard
 
 logger = logging.getLogger("speculators")
 
@@ -221,9 +221,31 @@ def apply_fully_sharded(
         reduce_dtype=torch.float32,
     )
 
-    for layer in model.layers:  # type: ignore[union-attr]
-        fully_shard(layer, mp_policy=mp_policy)
+    # GLM-5.2/mtp: autograd keeps every unshard live through backward
+    # (58.6G resident on 64G cards, 2026-12-06); offload shards to CPU and
+    # stream modules back per-use so the NPU peak is one module at a time.
+    offload = None  # GLM-5.2/mtp: offload staging 双份反更糟(20:53 实证); Muon->adamw 才是根因解
+    layers = getattr(model, "layers", None)
+    if not layers:
+        layers = getattr(model, "mtp_layers", None) or []
+    for layer in layers:  # type: ignore[union-attr]
+        # GLM-5.2/mtp: a whole-layer FSDP group forces a single >12GiB unshard
+        # (all-gather) buffer and OOMs every card (2026-12-06). Shard layer
+        # children bottom-up instead: each expert/attention/mlp child becomes
+        # its own FSDP unit so the unshard buffer stays small.
+        for child in list(layer.children()):
+            if isinstance(child, torch.nn.ModuleList):
+                for sub in list(child):
+                    if any(True for _ in sub.parameters()):
+                        fully_shard(sub, mp_policy=mp_policy, offload_policy=offload, reshard_after_forward=False)
+            elif isinstance(getattr(child, "experts", None), torch.nn.ModuleList):
+                for sub in list(child.experts):
+                    if any(True for _ in sub.parameters()):
+                        fully_shard(sub, mp_policy=mp_policy, offload_policy=offload, reshard_after_forward=False)
+            if any(True for _ in child.parameters()):
+                fully_shard(child, mp_policy=mp_policy, offload_policy=offload, reshard_after_forward=False)
+        fully_shard(layer, mp_policy=mp_policy, offload_policy=offload, reshard_after_forward=False)
 
-    fully_shard(model, mp_policy=mp_policy)
+    fully_shard(model, mp_policy=mp_policy, offload_policy=offload, reshard_after_forward=False)
 
     return model

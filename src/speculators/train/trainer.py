@@ -136,7 +136,7 @@ class _StepTimer:
             "fetch_frac": fetch_ms / step_ms if step_ms > 0 else 0.0,
             "queue_ms": (m["queue"] - m["start"]) * 1000,
             "h2d_ms": (m["fetch"] - m["pre_h2d"]) * 1000,
-            "clip_ms": (m["bwd"] - m["pre_clip"]) * 1000,
+            "clip_ms": (m["bwd"] - m.get("pre_clip", m["bwd"])) * 1000,
         }
         if self._memory:
             result["memory_mb"] = dict(self._memory)
@@ -383,28 +383,42 @@ class Trainer:
             self._setup_model_ddp(load_checkpoint)
 
     def _setup_model_fsdp(self, load_checkpoint: bool):
+        # GLM-5.2/mtp: embed/lm_head are verifier-pretrained weights; freezing
+        # them is standard for MTP head training and frees their autograd
+        # retention (~3.8G unsharded) -- the margin this 10.9B MoE draft needs
+        # to fit backward on 64G cards (58.6G + 6G gather vs 61.27G, 2026-12-06).
+        for _frozen_name in ("embed_tokens", "lm_head"):
+            _m = getattr(self.model, _frozen_name, None)
+            if _m is not None and any(True for _ in _m.parameters()):
+                _m.requires_grad_(False)
+                root_logger.info(f"[mem-probe] froze {_frozen_name}")
+        # GLM-5.2/mtp: fp32-built draft (43.6G) doubles every FSDP state-dict
+        # broadcast buffer; 64G NPU cards OOM at 56.2G resident + 6G unshard
+        # (2026-12-06). Cast the whole draft to bf16 BEFORE sharding so the
+        # model, the broadcast, and the shards all halve.
+        self.model.to(torch.bfloat16)
         # Capture full state dict on rank 0 before FSDP sharding
-        full_state_dict = {}
-        if not load_checkpoint and dist.get_rank() == 0:
-            full_state_dict = self.model.state_dict()
-
+        # GLM-5.2/mtp (2026-12-06): every rank loads the SAME --from-pretrained
+        # checkpoint, so the rank-0 full-state-dict broadcast is redundant and
+        # its per-rank full-tensor buffers OOM 64G cards (56.2G resident + 6G
+        # unshard). fully_shard preserves loaded values in place; skip both the
+        # state-dict capture and the broadcast when not resuming.
         apply_fully_sharded(self.model, param_dtype=self.config.hidden_states_dtype)
 
         if load_checkpoint:
             self.checkpointer.load_model_state_dict(self.model)
         else:
-            # Broadcast full state dict from rank 0 to all ranks
-            set_model_state_dict(
-                self.model,
-                full_state_dict,
-                options=StateDictOptions(
-                    full_state_dict=True,
-                    broadcast_from_rank0=True,
-                    strict=False,
-                ),
-            )
-            del full_state_dict
             dist.barrier()
+        if dist.get_rank() == 0:
+            _alloc = torch.npu.memory_allocated() / 2**30
+            _units = sum(1 for m in self.model.modules() if m.__class__.__name__ == "FSDPModule")
+            _npar = sum(p.numel() for p in self.model.parameters()) / 1e9
+            _dt = next(self.model.parameters()).dtype
+            root_logger.info(f"[mem-probe] setup done alloc={_alloc:.2f}GiB units={_units} params={_npar:.2f}B dtype={_dt}")
+            for _n, _m in self.model.named_modules():
+                _np = sum(p.numel() for p in _m.parameters(recurse=False))
+                if _np > 50_000_000:
+                    root_logger.info(f"[mem-probe] {_n}: {_np/1e6:.0f}M direct params {_m.__class__.__name__}")
 
     def _setup_model_ddp(self, load_checkpoint: bool):
         self.model.to(self.local_rank)  # type: ignore[arg-type]
@@ -567,6 +581,9 @@ class Trainer:
                 self.device_type, dtype=self.config.hidden_states_dtype
             ):
                 timer.mark("fetch")
+                root_logger.info(
+                    f"[mem-probe] pre-model alloc={torch.npu.memory_allocated() / 2**30:.2f}GiB"
+                )
                 _draft_tokens, loss, metrics = self.model(
                     **gpu_batch, **(self.config.train_call_kwargs or {})
                 )

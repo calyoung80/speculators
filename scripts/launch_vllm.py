@@ -446,13 +446,23 @@ def _save_vllm_provenance(
 def _build_train_cmd(args, vllm_args):
     from transformers import AutoConfig  # noqa: PLC0415
 
-    config = AutoConfig.from_pretrained(
-        args.model,
-        trust_remote_code=args.trust_remote_code,
-    )
-    if hasattr(config, "text_config"):
-        config = config.text_config
-    num_hidden_layers = config.num_hidden_layers
+    num_hidden_layers = None
+    try:
+        config = AutoConfig.from_pretrained(
+            args.model,
+            trust_remote_code=args.trust_remote_code,
+        )
+        if hasattr(config, "text_config"):
+            config = config.text_config
+        num_hidden_layers = config.num_hidden_layers
+    except Exception:
+        # tf5 huggingface_hub 严校验拒 V4 hash_moe —— json 直读兜底（两容器架构）
+        import json as _json
+        with open(os.path.join(args.model, "config.json"), encoding="utf-8") as _f:
+            _cfg = _json.load(_f)
+        if isinstance(_cfg.get("text_config"), dict):
+            _cfg = _cfg["text_config"]
+        num_hidden_layers = int(_cfg["num_hidden_layers"])
 
     if args.target_layer_ids:
         target_layer_ids = args.target_layer_ids
