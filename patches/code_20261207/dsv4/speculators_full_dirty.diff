@@ -1,0 +1,766 @@
+diff --git a/hs_connectors/README.md b/hs_connectors/README.md
+index f95fd10..aa049c2 100644
+--- a/hs_connectors/README.md
++++ b/hs_connectors/README.md
+@@ -10,6 +10,17 @@ The package should be installed alongside Speculators as well as within the same
+ 
+ The filesystem backend enables the transfer of hidden states between vLLM and Speculators on a single node with a shared filesystem. Hidden states are serialized as safetensors files with file-lock synchronization to prevent partial reads. Cached samples are stored by index and can be reused across training runs.
+ 
++Large hidden-state pools can put significant pressure on the host page cache and
++on worker anonymous memory. The filesystem backend includes two opt-in
++mitigations, both disabled by default:
++
++- `HS_READONLY_VIEWS=1` loads safetensors samples as read-only `mmap` views
++  instead of copying every tensor into the worker heap. The data path must not
++  mutate loaded tensors in place while this is enabled.
++- `HS_FADVISE_DONTNEED=1` issues `POSIX_FADV_DONTNEED` after a sample is loaded
++  so the clean page-cache copy does not accumulate. Files smaller than 64 MiB
++  are skipped; override with `HS_FADVISE_MIN_BYTES`.
++
+ ### Mooncake
+ 
+ The Mooncake backend enables multi-node training by transferring hidden states between vLLM and Speculators across nodes over TCP or RDMA, without requiring a shared filesystem. It uses a Mooncake distributed key-value store where each sample is written as a single object under a sanitized request ID; the put is atomic, so the object becoming visible means the sample is complete and ready for consumption. This follows a similar pattern to disaggregated prefill and decode.
+diff --git a/hs_connectors/pyproject.toml b/hs_connectors/pyproject.toml
+index ccaf75d..28846d4 100644
+--- a/hs_connectors/pyproject.toml
++++ b/hs_connectors/pyproject.toml
+@@ -30,6 +30,7 @@ license = "Apache-2.0"
+ license-files = ["LICENSE"]
+ authors = [ { name = "Red Hat"} ]
+ dependencies = [
++    "numpy",
+     "safetensors",
+     "torch>=2.6",
+ ]
+diff --git a/hs_connectors/src/hs_connectors/__init__.py b/hs_connectors/src/hs_connectors/__init__.py
+index 2431927..429dbd0 100644
+--- a/hs_connectors/src/hs_connectors/__init__.py
++++ b/hs_connectors/src/hs_connectors/__init__.py
+@@ -5,6 +5,8 @@ from hs_connectors.transfer import (
+     FP8Transfer,
+     HiddenStatesBackend,
+     HiddenStatesTransfer,
++    HttpBackend,
++    HttpTransfer,
+     MooncakeBackend,
+     MooncakeTransfer,
+ )
+@@ -16,6 +18,8 @@ __all__ = [
+     "FileTransfer",
+     "HiddenStatesBackend",
+     "HiddenStatesTransfer",
++    "HttpBackend",
++    "HttpTransfer",
+     "MooncakeBackend",
+     "MooncakeTransfer",
+ ]
+diff --git a/hs_connectors/src/hs_connectors/device.py b/hs_connectors/src/hs_connectors/device.py
+index 26e8282..6ad7c60 100644
+--- a/hs_connectors/src/hs_connectors/device.py
++++ b/hs_connectors/src/hs_connectors/device.py
+@@ -10,6 +10,7 @@ it to the ``torch`` module exposing the CUDA-like stream API.
+ from __future__ import annotations
+ 
+ import contextlib
++import threading
+ import os
+ from typing import Any
+ 
+@@ -62,3 +63,36 @@ def ensure_accelerator_context() -> None:
+         torch.zeros(1, device=accelerator)
+ 
+     _initialized_pid = pid
++
++
++_thread_ctx = threading.local()
++
++
++def ensure_thread_context(device_index: "int | None" = None) -> None:
++    """Bind an NPU context in the calling thread (thread-local guard).
++
++    CANN contexts are thread-local; mooncake's adxl engine executes fabric
++    transfers in the calling thread, so pool threads that call the store
++    must each hold a context. Unlike ensure_accelerator_context
++    (PID-guarded for forked workers), this guard is thread-local and safe
++    to call from ThreadPoolExecutor initializers.
++
++    device_index pins the thread to a specific device; when omitted the
++    thread's current device is used. Callers that know the rank's device
++    should pass it explicitly because fresh threads may default to 0.
++    """
++    if getattr(_thread_ctx, "initialized", False):
++        return
++    accelerator = torch.accelerator.current_accelerator()
++    if accelerator is None or not torch.accelerator.is_available():
++        return
++    with contextlib.suppress(Exception):
++        if device_index is not None:
++            torch.accelerator.set_device_index(device_index)
++        else:
++            torch.accelerator.set_device_index(
++                torch.accelerator.current_device_index()
++            )
++    with contextlib.suppress(Exception):
++        torch.zeros(1, device=accelerator)
++    _thread_ctx.initialized = True
+diff --git a/hs_connectors/src/hs_connectors/fp8_utils.py b/hs_connectors/src/hs_connectors/fp8_utils.py
+index ab9a7f1..c253273 100644
+--- a/hs_connectors/src/hs_connectors/fp8_utils.py
++++ b/hs_connectors/src/hs_connectors/fp8_utils.py
+@@ -4,7 +4,7 @@ Uses per-token scaling: one float32 scale per token, computed over all
+ non-token dimensions (e.g. ``num_layers`` and ``hidden_size`` combined for a
+ ``[seq_len, num_layers, hidden_size]`` hidden-states tensor).
+ 
+-Quantize: scale = amax / FP8_MAX; fp8 = (tensor / scale).to(fp8_dtype)
++Quantize: scale = amax / FP8_MAX; fp8 = clamp(tensor / scale, ±FP8_MAX).to(fp8)
+ Dequantize: restored = fp8.to(target_dtype) * scale
+ """
+ 
+@@ -12,6 +12,8 @@ from __future__ import annotations
+ 
+ import torch
+ 
++from hs_connectors.mooncake_store import assert_finite
++
+ SCALES_KEY = "hidden_states_scales"
+ 
+ 
+@@ -33,21 +35,30 @@ def quantize_tensor_to_fp8(
+ 
+     Args:
+         tensor: Input tensor whose first dimension is the token/sequence
+-            dimension, e.g. ``[seq_len, num_layers, hidden_size]``, in any
+-            float dtype.
++            dimension, e.g. ``[seq_len, num_layers, hidden_size]``. vLLM
++            writes these as float16, bfloat16, or float32, all of which fit
++            in the float32 scale.
+ 
+     Returns:
+         Tuple of ``(fp8_tensor, scale)`` where ``scale`` has the same rank as
+         ``tensor`` but every dimension except dim 0 is 1 (e.g.
+         ``[seq_len, 1, 1]``), so it broadcasts directly against ``tensor``.
++
++    Raises:
++        NonFiniteTensorError: If ``tensor`` is a non-empty floating tensor
++            containing NaN or infinity. Nothing is quantized in that case.
+     """
++    # Same gate Mooncake uses before publish: do not quantize NaN or Inf.
++    assert_finite("hidden_states", tensor)
+     fp8_dtype = _fp8_dtype()
+     fp8_max = torch.finfo(fp8_dtype).max
+     fp32 = tensor.float()
+     reduce_dims = tuple(range(1, fp32.dim()))
+     amax = fp32.abs().amax(dim=reduce_dims, keepdim=True)
+     scale = (amax / fp8_max).clamp(min=1e-12)
+-    fp8_tensor = (fp32 / scale).to(fp8_dtype)
++    # e4m3 has no infinity. amax / scale can round slightly above fp8_max,
++    # and that overflow becomes NaN instead of saturating.
++    fp8_tensor = (fp32 / scale).clamp(-fp8_max, fp8_max).to(fp8_dtype)
+     return fp8_tensor, scale
+ 
+ 
+diff --git a/hs_connectors/src/hs_connectors/mooncake_hidden_states_connector.py b/hs_connectors/src/hs_connectors/mooncake_hidden_states_connector.py
+index d2ad48c..1ff7374 100644
+--- a/hs_connectors/src/hs_connectors/mooncake_hidden_states_connector.py
++++ b/hs_connectors/src/hs_connectors/mooncake_hidden_states_connector.py
+@@ -48,6 +48,13 @@ if TYPE_CHECKING:
+ logger = init_logger(__name__)
+ 
+ 
++# Chunking activates for sequences > 8192 tokens; at or below that the
++# original single-op path runs unchanged. Each gather slice is 8192 tokens
++# (8192 * 6 * 6144 * 2B ~= 600 MB), inside the proven-safe envelope.
++_HS_GATHER_CHUNK_THRESHOLD = 8192
++_HS_GATHER_CHUNK_TOKENS = 8192
++
++
+ def sanitize_key(key: str) -> str:
+     """Make a request id safe to use as a Mooncake key."""
+     safe = re.sub(r"[^a-zA-Z0-9_-]", "_", key)
+@@ -290,17 +297,28 @@ class MooncakeHiddenStatesConnector(KVConnectorBase_V1, SupportsHMA):
+         try:
+             with self._device().stream(copy_stream):
+                 slot_mapping = slot_mapping.to(self._kv_cache.device, non_blocking=True)
++                # Flat-index gather (PR 20261113): the three-subscript
++                # AiCPU fallback is eliminated, so one gather serves any
++                # request size. Slicing below only bounds the DtoH chunks
++                # handed to the store (8M-element sub-copies).
+                 hidden_states = extract_from_kv_cache(
+                     self._kv_cache,
+                     slot_mapping,
+                     num_tokens,
+                 )
+                 assert_finite("hidden_states", hidden_states)
+-                # The DtoH copy into the store's registered staging buffer runs
+-                # on the copy stream and completes before the put.
++                if num_tokens <= _HS_GATHER_CHUNK_THRESHOLD:
++                    payload = hidden_states
++                else:
++                    payload = [
++                        hidden_states[
++                            s : min(s + _HS_GATHER_CHUNK_TOKENS, num_tokens)
++                        ]
++                        for s in range(0, num_tokens, _HS_GATHER_CHUNK_TOKENS)
++                    ]
+                 self._store.put_sample(
+                     pending.transfer_manifest,
+-                    {"hidden_states": hidden_states, "token_ids": pending.token_ids},
++                    {"hidden_states": payload, "token_ids": pending.token_ids},
+                 )
+         except Exception as exc:
+             try:
+diff --git a/hs_connectors/src/hs_connectors/mooncake_store.py b/hs_connectors/src/hs_connectors/mooncake_store.py
+index 9bcf7ff..9a3856a 100644
+--- a/hs_connectors/src/hs_connectors/mooncake_store.py
++++ b/hs_connectors/src/hs_connectors/mooncake_store.py
+@@ -9,6 +9,7 @@ response so the two sides can run on different nodes.
+ 
+ from __future__ import annotations
+ 
++import ctypes
+ import json
+ import logging
+ import threading
+@@ -17,6 +18,7 @@ from dataclasses import dataclass
+ from math import prod
+ from typing import Any
+ 
++import numpy as np
+ import torch
+ 
+ from hs_connectors.device import ensure_accelerator_context
+@@ -27,7 +29,6 @@ logger = logging.getLogger(__name__)
+ VERSION = 1
+ 
+ _TENSOR_ALIGN = 64
+-_STAGING_GRANULE = 64 << 20
+ _OBJECT_NOT_FOUND = -704
+ _MIN_POLL_INTERVAL = 0.001
+ 
+@@ -102,13 +103,10 @@ def _parse_dtype(key: str, name: str, value: Any) -> torch.dtype:
+     return dtype
+ 
+ 
+-def _empty_host(nbytes: int, pin: bool) -> torch.Tensor:
+-    if pin:
+-        try:
+-            return torch.empty(nbytes, dtype=torch.uint8, pin_memory=True)
+-        except Exception:  # noqa: BLE001 - accelerator without pinned memory
+-            logger.warning("Pinned host memory unavailable; using pageable memory")
+-    return torch.empty(nbytes, dtype=torch.uint8)
++def _lease_tensor(lease: Any, nbytes: int) -> torch.Tensor:
++    """Wrap a staging lease as a writable CPU ``torch.uint8`` view."""
++    buf = (ctypes.c_ubyte * nbytes).from_address(int(lease.ptr))
++    return torch.from_numpy(np.ctypeslib.as_array(buf))
+ 
+ 
+ @dataclass
+@@ -140,16 +138,30 @@ class MooncakeHiddenStatesStore:
+     Each sample is one raw object containing 64-byte-aligned tensor bytes. The
+     versioned transfer manifest is supplied separately and describes the layout
+     of those bytes. A Mooncake put becomes visible atomically, so the object's
+-    presence marks the sample complete. Per-thread staging buffers are
+-    registered with Mooncake once, allowing ``put_from``/``get_into`` to use
+-    those buffers directly without an additional Mooncake client-side bounce
+-    buffer.
++    presence marks the sample complete. Staging leases are sub-allocated from
++    the store's registered client buffer, so ``put_from``/``get_into`` use them
++    directly without a client-side bounce copy.
+     """
+ 
+     def __init__(self, config: MooncakeStoreConfig):
+         self.config = config
+         self._store = None
+-        self._staging: dict[tuple[int, str], torch.Tensor] = {}
++        self._pool = None
++        self._pool_lock = threading.Lock()
++
++    def __getstate__(self):
++        # BufferPool, locks, and the C++ store are process-local;
++        # DataLoader workers recreate them via lazy setup().
++        state = self.__dict__.copy()
++        state["_pool"] = None
++        state["_pool_lock"] = None
++        state["_store"] = None
++        return state
++
++    def __setstate__(self, state):
++        self.__dict__.update(state)
++        self._pool = None
++        self._pool_lock = threading.Lock()
+ 
+     @property
+     def is_setup(self):
+@@ -203,27 +215,19 @@ class MooncakeHiddenStatesStore:
+             raise RuntimeError("call setup() first")
+         return self._store
+ 
+-    def _staging_buffer(self, role: str, nbytes: int) -> torch.Tensor:
+-        """This thread's registered buffer for ``role``, grown to ``nbytes``."""
+-        store = self._require_store()
+-        slot = (threading.get_ident(), role)
+-        buffer = self._staging.get(slot)
+-        if buffer is not None and buffer.numel() >= nbytes:
+-            return buffer
+-        if buffer is not None:
+-            del self._staging[slot]
+-            result = store.unregister_buffer(buffer.data_ptr())
+-            if result != 0:
+-                logger.warning("Mooncake unregister_buffer returned %s", result)
+-        capacity = -(-max(nbytes, 1) // _STAGING_GRANULE) * _STAGING_GRANULE
+-        buffer = _empty_host(capacity, pin=role == "put")
+-        _check_store_result(
+-            "register_buffer",
+-            f"<{role} staging>",
+-            store.register_buffer(buffer.data_ptr(), capacity),
+-        )
+-        self._staging[slot] = buffer
+-        return buffer
++    def _staging_pool(self):
++        """Lazily create the BufferPool over the store's registered client buffer."""
++        if self._pool is None:
++            with self._pool_lock:
++                if self._pool is None:
++                    from mooncake.store import (  # type: ignore[import-not-found] # noqa: PLC0415
++                        BufferPool,
++                    )
++
++                    self._pool = BufferPool(
++                        self._require_store(), max_bytes=self.config.local_buffer_size
++                    )
++        return self._pool
+ 
+     def put_sample(
+         self, transfer_manifest: dict[str, Any], tensors: dict[str, torch.Tensor]
+@@ -231,10 +235,8 @@ class MooncakeHiddenStatesStore:
+         """Publish ``tensors``, which may live on the accelerator.
+ 
+         The transfer manifest supplies the packed byte layout shared with the
+-        consumer.
+-
+-        Device tensors are copied into the pinned staging buffer on the current
+-        stream, so callers can pick the stream the DtoH copy runs on.
++        consumer. Device tensors are copied into a staging lease on the current
++        stream, then published zero-copy via ``put_from``.
+         """
+         tensor_spec = transfer_manifest["tensors"]
+         total_bytes = transfer_manifest["metadata"]["total_aligned_bytes"]
+@@ -249,23 +251,37 @@ class MooncakeHiddenStatesStore:
+ 
+         for name, spec in tensor_spec.items():
+             tensor = tensors[name]
+-            expected_shape = tuple(spec["shape"])
+-            if tuple(tensor.shape) != expected_shape:
+-                raise MooncakeIntegrityError(
+-                    f"Producer tensor {name!r} shape {tuple(tensor.shape)} does not "
+-                    f"match manifest shape {expected_shape}"
+-                )
+-
+             expected_dtype = _parse_dtype(
+                 transfer_manifest["handle"], name, spec["dtype"]
+             )
+-            if tensor.dtype != expected_dtype:
+-                raise MooncakeIntegrityError(
+-                    f"Producer tensor {name!r} dtype {tensor.dtype} does not "
+-                    f"match manifest dtype {expected_dtype}"
++            if isinstance(tensor, list):
++                # Chunked device tensor (payload-size fix): gathered in token
++                # slices by the connector; validated by total byte size.
++                if not tensor:
++                    raise MooncakeIntegrityError(
++                        f"Producer tensor {name!r} chunk list is empty"
++                    )
++                if tensor[0].dtype != expected_dtype:
++                    raise MooncakeIntegrityError(
++                        f"Producer tensor {name!r} dtype {tensor[0].dtype} does not "
++                        f"match manifest dtype {expected_dtype}"
++                    )
++                actual_nbytes = sum(
++                    c.numel() * c.element_size() for c in tensor
+                 )
+-
+-            actual_nbytes = tensor.numel() * tensor.element_size()
++            else:
++                expected_shape = tuple(spec["shape"])
++                if tuple(tensor.shape) != expected_shape:
++                    raise MooncakeIntegrityError(
++                        f"Producer tensor {name!r} shape {tuple(tensor.shape)} does not "
++                        f"match manifest shape {expected_shape}"
++                    )
++                if tensor.dtype != expected_dtype:
++                    raise MooncakeIntegrityError(
++                        f"Producer tensor {name!r} dtype {tensor.dtype} does not "
++                        f"match manifest dtype {expected_dtype}"
++                    )
++                actual_nbytes = tensor.numel() * tensor.element_size()
+             if actual_nbytes != spec["nbytes"]:
+                 raise MooncakeIntegrityError(
+                     f"Producer tensor {name!r} has {actual_nbytes} bytes, but the "
+@@ -273,16 +289,41 @@ class MooncakeHiddenStatesStore:
+                 )
+ 
+         store = self._require_store()
+-        staging = self._staging_buffer("put", total_bytes)
+-
+-        for name, spec in tensor_spec.items():
+-            tensor = tensors[name]
+-            region = staging[spec["offset"] : spec["offset"] + spec["nbytes"]]
+-            region.view(tensor.dtype).view(tensor.shape).copy_(tensor)
+-
+-        handle = transfer_manifest["handle"]
+-        result = store.put_from(handle, staging.data_ptr(), total_bytes)
+-        _check_store_result("put_from", handle, result)
++        # Lease memory lives in the registered client buffer, so put_from needs
++        # no register_buffer (caller memory fails with -600 on Ascend fabric).
++        lease = self._staging_pool().acquire(total_bytes)
++        try:
++            staging = _lease_tensor(lease, total_bytes)
++
++            for name, spec in tensor_spec.items():
++                tensor = tensors[name]
++                region = staging[spec["offset"] : spec["offset"] + spec["nbytes"]]
++                if isinstance(tensor, list):
++                    # Copy each chunk into its slice of the packed region so every
++                    # DtoH stays small (a single ~2.4 GB pinned copy hangs AICPU).
++                    off = 0
++                    step = 8 * 1024 * 1024  # 8M elements, node82-proven DtoH slice
++                    for chunk in tensor:
++                        n = chunk.numel() * chunk.element_size()
++                        dst = region[off : off + n].view(chunk.dtype).reshape(-1)
++                        src_flat = chunk.reshape(-1)
++                        for s_ in range(0, src_flat.numel(), step):
++                            e = min(s_ + step, src_flat.numel())
++                            dst[s_:e].copy_(src_flat[s_:e])
++                        off += n
++                    if off != spec["nbytes"]:
++                        raise MooncakeIntegrityError(
++                            f"Producer tensor {name!r} chunks covered {off} bytes, "
++                            f"but the manifest reserves {spec['nbytes']}"
++                        )
++                else:
++                    region.view(tensor.dtype).view(tensor.shape).copy_(tensor)
++
++            handle = transfer_manifest["handle"]
++            result = store.put_from(handle, lease.ptr, total_bytes)
++            _check_store_result("put_from", handle, result)
++        finally:
++            lease.release()
+ 
+     def put_error(self, transfer_manifest: dict[str, Any], error: str) -> None:
+         """Publish a small terminal marker so consumers fail fast and can retry."""
+@@ -334,15 +375,21 @@ class MooncakeHiddenStatesStore:
+         handle = transfer_manifest["handle"]
+         tensor_specs = transfer_manifest["tensors"]
+         expected_payload_size = transfer_manifest["metadata"]["total_aligned_bytes"]
+-        staging_tensor = self._read_from_store(handle, expected_payload_size)
++        staging_tensor, lease = self._read_from_store(handle, expected_payload_size)
+ 
+-        return {
+-            name: self._extract_tensor(handle, name, staging_tensor, spec)
+-            for name, spec in tensor_specs.items()
+-        }
++        try:
++            return {
++                name: self._extract_tensor(handle, name, staging_tensor, spec)
++                for name, spec in tensor_specs.items()
++            }
++        finally:
++            lease.release()
+ 
+     def _read_from_store(self, key, expected_payload_size: int = 0):
+-        """Read one raw Mooncake object into the registered get buffer."""
++        """Read one raw Mooncake object into a staging lease via ``get_into``.
++
++        Returns ``(tensor, lease)``; the view is invalid after ``lease.release()``.
++        """
+         store = self._require_store()
+         size = store.get_size(key)
+         if not isinstance(size, int) or size < 0:
+@@ -355,21 +402,27 @@ class MooncakeHiddenStatesStore:
+                 f"size {expected_payload_size}"
+             )
+ 
+-        staging = self._staging_buffer("get", size)
+-        received = store.get_into(key, staging.data_ptr(), size)
+-        if received != size:
+-            raise MooncakeIntegrityError(
+-                f"Mooncake get_into for key={key} returned {received}, "
+-                f"expected {size} bytes"
+-            )
+-
+-        return staging[:size]
++        lease = self._staging_pool().acquire(size)
++        try:
++            received = store.get_into(key, lease.ptr, size)
++            if received != size:
++                raise MooncakeIntegrityError(
++                    f"Mooncake get_into for key={key} returned {received}, "
++                    f"expected {size} bytes"
++                )
++            return _lease_tensor(lease, size), lease
++        except BaseException:
++            lease.release()
++            raise
+ 
+     def _process_error(self, error_handle, transfer_manifest: dict[str, Any]):
+         """Read a producer error marker and raise it as an integrity error."""
+-        obj = self._read_from_store(error_handle)
++        obj, lease = self._read_from_store(error_handle)
++        try:
++            raw = obj.numpy().tobytes()
++        finally:
++            lease.release()
+ 
+-        raw = obj.numpy().tobytes()
+         try:
+             error_dict = json.loads(raw)
+         except (UnicodeDecodeError, json.JSONDecodeError) as e:
+@@ -393,7 +446,7 @@ class MooncakeHiddenStatesStore:
+     def _extract_tensor(
+         key: str, name: str, obj: torch.Tensor, spec: Any
+     ) -> torch.Tensor:
+-        """Copy one tensor out of the staging buffer, which the next get reuses."""
++        """Copy one tensor out of the staging lease before it is released."""
+         try:
+             shape = tuple(int(d) for d in spec["shape"])
+             dtype = _parse_dtype(key, name, spec["dtype"])
+diff --git a/hs_connectors/src/hs_connectors/transfer.py b/hs_connectors/src/hs_connectors/transfer.py
+index 3176e82..d032d40 100644
+--- a/hs_connectors/src/hs_connectors/transfer.py
++++ b/hs_connectors/src/hs_connectors/transfer.py
+@@ -15,9 +15,25 @@ import torch
+ from safetensors.torch import load_file
+ 
+ from hs_connectors.fp8_utils import SCALES_KEY, dequantize_fp8_tensor
++from hs_connectors.http_store import HttpStore, HttpStoreConfig
+ from hs_connectors.mooncake_store import MooncakeHiddenStatesStore, MooncakeStoreConfig
+ from hs_connectors.mooncake_te_store import MooncakeTEConfig, MooncakeTEStore
+ 
++try:  # 1120 fix: page-cache drop + read-only views (opt-in env, default off)
++    from hs_connectors.page_cache_drop import drop_page_cache
++    from hs_connectors.readonly_views import load_file_views, views_enabled
++except Exception:  # pragma: no cover -- training must never die on this
++
++    def drop_page_cache(*_args, **_kwargs):  # type: ignore[misc]
++        return False
++
++    def load_file_views(*_args, **_kwargs):  # type: ignore[misc]
++        return None
++
++    def views_enabled() -> bool:  # type: ignore[misc]
++        return False
++
++
+ if TYPE_CHECKING:
+     import argparse
+     from collections.abc import Callable
+@@ -132,7 +148,14 @@ def _load_hs_file(file_path: Path) -> dict[str, torch.Tensor] | None:
+         wait_for_lock(lock_path)
+ 
+     if file_path.exists():
+-        return load_file(file_path)
++        if views_enabled():
++            sample = load_file_views(file_path)
++            if sample is not None:
++                drop_page_cache(file_path)
++                return sample
++        sample = load_file(file_path)
++        drop_page_cache(file_path)
++        return sample
+ 
+     return None
+ 
+@@ -373,7 +396,7 @@ class MooncakeBackend(HiddenStatesBackend):
+         _add_argument_if_absent(
+             parser,
+             "--mooncake-protocol",
+-            choices=["tcp", "rdma"],
++            choices=["tcp", "rdma", "ascend"],
+             default="tcp",
+             help="Mooncake transport protocol. Used with backend=mooncake.",
+         )
+@@ -571,3 +594,121 @@ class MooncakeTEBackend(HiddenStatesBackend):
+                 "mooncake_te": dataclasses.asdict(te_cfg),
+             },
+         }
++
++
++# ---------------------------------------------------------------------------
++# HTTP backend (plain HTTP key-value server; no fabric memory required)
++# ---------------------------------------------------------------------------
++
++
++class HttpTransfer(HiddenStatesTransfer):
++    """HTTP key-value store based hidden-states transfer.
++
++    The trainer GETs packed tensor bytes from an HTTP server that the
++    vLLM-side ``HttpHiddenStatesConnector`` PUTs to. Useful on Ascend
++    nodes where the mooncake adxl engine cannot allocate fabric memory
++    inside vLLM workers.
++    """
++
++    def __init__(self, store: HttpStore):
++        self.store = store
++
++    def setup(self) -> None:
++        if not self.store.is_setup:
++            self.store.setup()
++
++    def get_cached(self, file_idx: int) -> dict[str, torch.Tensor] | None:  # noqa: ARG002
++        return None
++
++    def get_generated(
++        self, hs_transfer_params: dict[str, Any]
++    ) -> dict[str, torch.Tensor] | None:
++        return self.store.get_sample(hs_transfer_params)
++
++    def delete(self, handle: str) -> None:
++        self.store.delete_sample(handle)
++
++
++@HiddenStatesBackend.register("http")
++class HttpBackend(HiddenStatesBackend):
++    """HTTP key-value store backend (no mooncake, no fabric memory).
++
++    Requires a running HTTP key-value server (see
++    ``scripts/hs_http_server.py``) reachable at ``--http-endpoint``.
++    """
++
++    @staticmethod
++    def _add_http_args(parser: argparse.ArgumentParser) -> None:
++        _add_argument_if_absent(
++            parser,
++            "--http-endpoint",
++            type=str,
++            default="http://127.0.0.1:9020",
++            help=(
++                "Base URL of the HTTP hidden-states key-value server "
++                "(e.g. http://10.100.1.67:50088). Used with backend=http."
++            ),
++        )
++        _add_argument_if_absent(
++            parser,
++            "--http-connection-pool-size",
++            type=int,
++            default=8,
++            help="Keep-alive connection pool size per HttpStore (default 8).",
++        )
++        _add_argument_if_absent(
++            parser,
++            "--http-max-chunk-mib",
++            type=float,
++            default=512.0,
++            help="Payloads above this (MiB) are split into chunks of this size and transferred in parallel (default 512).",
++        )
++
++    @staticmethod
++    def add_train_args(parser: argparse.ArgumentParser) -> None:
++        HttpBackend._add_http_args(parser)
++
++    @staticmethod
++    def add_launch_args(parser: argparse.ArgumentParser) -> None:
++        HttpBackend._add_http_args(parser)
++        _add_argument_if_absent(
++            parser,
++            "--http-writer-threads",
++            type=int,
++            default=4,
++            help="Number of asynchronous HTTP writer threads in the vLLM client.",
++        )
++
++    @staticmethod
++    def _store_config_from_args(args: argparse.Namespace) -> HttpStoreConfig:
++        return HttpStoreConfig(
++            endpoint=args.http_endpoint,
++            max_connections=args.http_connection_pool_size,
++            chunk_size_bytes=int(args.http_max_chunk_mib * 1024**2),
++        )
++
++    @staticmethod
++    def from_train_args(
++        args: argparse.Namespace,
++        data_path: str,  # noqa: ARG004
++    ) -> HttpTransfer:
++        store = HttpStore(HttpBackend._store_config_from_args(args))
++        return HttpTransfer(store)
++
++    @staticmethod
++    def build_kv_transfer_config(args: argparse.Namespace) -> dict[str, Any]:
++        http_cfg = HttpBackend._store_config_from_args(args)
++
++        return {
++            "kv_connector": "HttpHiddenStatesConnector",
++            "kv_role": "kv_producer",
++            "kv_connector_module_path": (
++                "hs_connectors.http_hidden_states_connector"
++            ),
++            "kv_connector_extra_config": {
++                "http": {
++                    **http_cfg.to_dict(),
++                    "num_writer_threads": args.http_writer_threads,
++                },
++            },
++        }
+diff --git a/scripts/launch_vllm.py b/scripts/launch_vllm.py
+index 82b7b64..f2ee41a 100644
+--- a/scripts/launch_vllm.py
++++ b/scripts/launch_vllm.py
+@@ -446,13 +446,23 @@ def _save_vllm_provenance(
+ def _build_train_cmd(args, vllm_args):
+     from transformers import AutoConfig  # noqa: PLC0415
+ 
+-    config = AutoConfig.from_pretrained(
+-        args.model,
+-        trust_remote_code=args.trust_remote_code,
+-    )
+-    if hasattr(config, "text_config"):
+-        config = config.text_config
+-    num_hidden_layers = config.num_hidden_layers
++    num_hidden_layers = None
++    try:
++        config = AutoConfig.from_pretrained(
++            args.model,
++            trust_remote_code=args.trust_remote_code,
++        )
++        if hasattr(config, "text_config"):
++            config = config.text_config
++        num_hidden_layers = config.num_hidden_layers
++    except Exception:
++        # tf5 huggingface_hub 严校验拒 V4 hash_moe —— json 直读兜底（两容器架构）
++        import json as _json
++        with open(os.path.join(args.model, "config.json"), encoding="utf-8") as _f:
++            _cfg = _json.load(_f)
++        if isinstance(_cfg.get("text_config"), dict):
++            _cfg = _cfg["text_config"]
++        num_hidden_layers = int(_cfg["num_hidden_layers"])
+ 
+     if args.target_layer_ids:
+         target_layer_ids = args.target_layer_ids
+diff --git a/src/speculators/train/trainer.py b/src/speculators/train/trainer.py
+index 4b4c551..c5ade07 100644
+--- a/src/speculators/train/trainer.py
++++ b/src/speculators/train/trainer.py
+@@ -136,7 +136,7 @@ class _StepTimer:
+             "fetch_frac": fetch_ms / step_ms if step_ms > 0 else 0.0,
+             "queue_ms": (m["queue"] - m["start"]) * 1000,
+             "h2d_ms": (m["fetch"] - m["pre_h2d"]) * 1000,
+-            "clip_ms": (m["bwd"] - m["pre_clip"]) * 1000,
++            "clip_ms": (m["bwd"] - m.get("pre_clip", m["bwd"])) * 1000,
+         }
+         if self._memory:
+             result["memory_mb"] = dict(self._memory)
+diff --git a/src/speculators/utils/loading.py b/src/speculators/utils/loading.py
+index 536b34d..6daff85 100644
+--- a/src/speculators/utils/loading.py
++++ b/src/speculators/utils/loading.py
+@@ -13,8 +13,9 @@ _WEIGHT_ALIASES: dict[str, list[str]] = {
+         "tok_embeddings.weight",
+         "llm.embed.weight",
+         "backbone.embeddings.weight",  # HF Mamba-backbone (NemotronH, Mamba, ...)
++        "embed.weight",  # Ascend w8a8 conversion (no model. prefix)
+     ],
+-    "lm_head.weight": ["output.weight", "llm.unembed.weight"],
++    "lm_head.weight": ["output.weight", "llm.unembed.weight", "head.weight"],
+     "model.norm.weight": [
+         "llm.norm.weight",
+         # HF Mamba-backbone final norm (NemotronH, Mamba, ...); before bare
