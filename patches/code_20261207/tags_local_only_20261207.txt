@@ -1,0 +1,13 @@
+﻿# speculators 本地独有 tag 名映射(2026-12-07 核实)
+# 全部 22 个 tag 的对象均已在 github(main 或已推 tag);
+# 以下 9 个仅 tag 名未推(对象经 main 可达),丢失后按此重建:
+#   git tag <名> <提交>
+hsc-v0.7.0  c05b95b3
+hsc-v0.8.0  894e71f9
+hsc-v0.9.0  1c800f2b
+v0.2.0      02212fad
+v0.3.0      be6e86e7
+v0.4.0      d2914dce
+v0.6.0      d1a3ff3e
+v0.8.0      894e71f9
+v0.9.0      1c800f2b
