@@ -1,0 +1,5 @@
+--- a/speculators/train/dataloader.py
++++ b/speculators/train/dataloader.py
+@@ -102 +102 @@
+-        pin_memory=True,
++        pin_memory=False,

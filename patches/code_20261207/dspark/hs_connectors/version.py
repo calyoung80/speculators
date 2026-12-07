@@ -1,0 +1,6 @@
+version = "0.9.1a62"
+build_type = "nightly"
+build_iteration = "62"
+git_commit = "cda55c6b0ec9aa58a5adff0ada1471fa03c542d1"
+git_branch = "main"
+git_last_tag = "hsc-v0.9.0"
