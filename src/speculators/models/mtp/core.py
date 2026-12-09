@@ -6,12 +6,19 @@ from typing import Any, ClassVar, Literal
 
 import torch
 from torch import nn
+from torch.nn.attention.flex_attention import create_block_mask, create_mask
 from transformers import PretrainedConfig
 from transformers.masking_utils import create_causal_mask
 
 from speculators import SpeculatorModel
 from speculators.config import SpeculatorsConfig, VerifierConfig
 from speculators.model import DraftVocabMixin
+from speculators.models.attention import create_float_mask
+from speculators.models.eagle3.attention import (
+    create_combined_mask_mod,
+    extend_dense_mask_for_draft_tokens,
+    extend_mask_for_draft_tokens,
+)
 from speculators.models.mtp.capabilities import (
     MTPCapability,
     apply_glm_asset_facts,
@@ -44,6 +51,10 @@ _QWEN3_5_MROPE_SECTIONS = 3
 # ~2 GB at a 248k vocabulary).
 _HEAD_CE_CHUNK = 2048
 
+# Flex block masks are extended by whole blocks per draft step, so the flex path
+# pads rows to a multiple of this size.
+_FLEX_BLOCK_SIZE = 128
+
 
 class _TTTCache:
     """Minimal cache for the HF attention's `past_key_values.update` call.
@@ -60,7 +71,14 @@ class _TTTCache:
         self.new_k: torch.Tensor
         self.new_v: torch.Tensor
 
-    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):  # noqa: ARG002
+    def update(
+        self,
+        key_states,
+        value_states,
+        layer_idx,  # noqa: ARG002
+        cache_kwargs=None,  # noqa: ARG002
+        **kwargs,  # noqa: ARG002
+    ):
         self.new_k, self.new_v = key_states, value_states
         if not self.prefix_k:
             return key_states, value_states
@@ -68,30 +86,6 @@ class _TTTCache:
             torch.cat([*self.prefix_k, key_states], dim=-2),
             torch.cat([*self.prefix_v, value_states], dim=-2),
         )
-
-
-# With head_dim 256 the default flex-attention tiles need more shared memory than
-# Ada-class GPUs (e.g. L40S, ~100 KB per block) provide; smaller tiles fit.
-_SMALL_SMEM_FLEX_KERNEL_OPTIONS = {
-    "BLOCK_M": 32,
-    "BLOCK_N": 32,
-    "num_stages": 1,
-    "BLOCK_M1": 16,
-    "BLOCK_N1": 32,
-    "BLOCK_M2": 32,
-    "BLOCK_N2": 16,
-}
-_SMALL_SMEM_BYTES = 128 * 1024
-
-
-def _flex_kernel_options(device: torch.device) -> dict | None:
-    if device.type != "cuda":
-        return None
-    props = torch.cuda.get_device_properties(device)
-    smem = getattr(
-        props, "shared_memory_per_block_optin", props.shared_memory_per_block
-    )
-    return _SMALL_SMEM_FLEX_KERNEL_OPTIONS if smem < _SMALL_SMEM_BYTES else None
 
 
 def _ttt_mask_mod(doc: torch.Tensor, n: int):
@@ -112,22 +106,6 @@ def _ttt_mask_mod(doc: torch.Tensor, n: int):
         return context | own_chain
 
     return mask_mod
-
-
-def _ttt_block_mask(doc: torch.Tensor, n: int, step: int):
-    """Flex block mask for draft step ``step`` (0-based); see `_ttt_mask_mod`."""
-    from torch.nn.attention.flex_attention import create_block_mask  # noqa: PLC0415
-
-    return create_block_mask(
-        _ttt_mask_mod(doc, n),
-        B=None,
-        H=None,
-        Q_LEN=n,
-        KV_LEN=n * (step + 1),
-        device=doc.device,
-        # blockwise; eager materializes the dense Q x KV mask (~8 GB at 12k x 98k)
-        _compile=True,
-    )
 
 
 def _prepare_mtp_position_ids(
@@ -221,9 +199,20 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
     d2t: torch.Tensor | None
 
     def __init__(self, config: MTPSpeculatorConfig) -> None:
-        # SDPA, not eager — eager OOMs on long sequences (#886).
+        # Same attention backends as Eagle3: flex by default, sdpa / eager (dense
+        # masks) for hardware without flex attention.
         if config.transformer_layer_config._attn_implementation is None:  # noqa: SLF001
-            config.transformer_layer_config._attn_implementation = "sdpa"  # noqa: SLF001
+            config.transformer_layer_config._attn_implementation = (  # noqa: SLF001
+                "simple_flex_attention"
+            )
+        self._attn_impl = config.transformer_layer_config._attn_implementation  # noqa: SLF001
+        self._create_mask_fn = (
+            create_block_mask
+            if self._attn_impl == "simple_flex_attention"
+            else create_float_mask
+            if self._attn_impl == "eager"
+            else create_mask
+        )
         super().__init__(config=config)
         self._init_vocab(config)
         if self.use_draft_vocab:
@@ -263,6 +252,9 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
             eps=tc.rms_norm_eps,  # type: ignore[arg-type]
         )
         self.verifier_norm.weight.requires_grad = False
+        # The layer only reads the prefix KV (see _TTTCache), so it may keep the
+        # cache under gradient checkpointing.
+        self.mtp_layers[0]._can_checkpoint_with_cache = True  # type: ignore[assignment]  # noqa: SLF001
 
         self.post_init()
         self._apply_capability_checkpoint_ignore_keys()
@@ -424,19 +416,29 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
             losses.append(loss)
             preds.append(pred)
         if not losses:
-            return hidden.new_zeros(0, dtype=torch.float32), targets.new_zeros(0)
+            # nothing supervised: an empty loss that is still part of the graph, so
+            # backward() works (and DDP sees every parameter) on such batches
+            return hidden.float().sum(dim=-1), targets.new_zeros(0)
         return torch.cat(losses), torch.cat(preds)
+
+    @torch.compiler.disable
+    def _extend_attn_mask(self, mask, seq_len: int):
+        """Append a diagonal KV block (each anchor's own draft-step KV)."""
+        if self._attn_impl == "simple_flex_attention":
+            return extend_mask_for_draft_tokens(mask)
+        return extend_dense_mask_for_draft_tokens(mask, seq_len)
 
     def forward(
         self,
         input_ids: torch.Tensor,
         hidden_states: torch.Tensor,
+        document_ids: torch.Tensor | None = None,
         attention_mask: torch.Tensor | None = None,
         position_ids: torch.Tensor | None = None,
         loss_mask: torch.Tensor | None = None,
         step_weights: list[float] | None = None,
         return_dict: bool = True,
-        train_forward: Literal["fastmtp", "vllm"] = "fastmtp",
+        train_forward: Literal["fastmtp", "vllm"] | None = None,
         **kwargs: Any,
     ) -> tuple:
         """Multi-step MTP training forward.
@@ -459,6 +461,14 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         :return: ``(draft_tokens, loss, metrics)``. ``draft_tokens[k]`` holds the
             step-k greedy predictions at the supervised positions only.
         """
+        capability = self._mtp_capability
+        if train_forward is None:
+            train_forward = (
+                "fastmtp"
+                if capability is not None
+                and capability.hidden_state_stage == "post_norm"
+                else "vllm"
+            )
         if train_forward not in ("fastmtp", "vllm"):
             raise ValueError(f"Unknown MTP train_forward {train_forward!r}")
         hidden_state_stage = kwargs.pop("hidden_state_stage", None)
@@ -473,7 +483,6 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         # of silently double-normalizing.  For a post-norm capability the
         # guard is absolute: an explicit ``pre_norm`` stage does not reopen
         # the vLLM path (plan §17.9 keeps it a Phase 8 experiment).
-        capability = self._mtp_capability
         if train_forward == "vllm" and (
             (capability is not None and capability.hidden_state_stage == "post_norm")
             or hidden_state_stage == "post_norm"
@@ -493,7 +502,7 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
         # transformer_layer_config and must run with the matching implementation.
         attn_config: Any = self.mtp_layers[0].self_attn.config  # type: ignore[union-attr]
         attn_config._attn_implementation = (  # noqa: SLF001
-            "flex_attention"
+            self._attn_impl
             if train_forward == "vllm"
             else self.config.transformer_layer_config._attn_implementation  # noqa: SLF001
         )
@@ -501,6 +510,7 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
             return self._forward_ttt(
                 input_ids,
                 self.verifier_norm(hidden_states),
+                document_ids,
                 position_ids,
                 loss_mask,
                 step_weights,
@@ -665,22 +675,23 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
 
         return (all_logits, total_loss, metrics)
 
-    def _forward_ttt(
+    def _forward_ttt(  # noqa: C901
         self,
         input_ids: torch.Tensor,
         hidden_states: torch.Tensor,
+        document_ids: torch.Tensor | None,
         position_ids: torch.Tensor | None,
         loss_mask: torch.Tensor | None,
         step_weights: list[float] | None,
     ) -> tuple:
         """Multi-step MTP forward aligned with vLLM's MTP proposer (training-time test).
 
-        Differences from `_forward_recursive` (FastMTP style), both matching vLLM:
+        Differences from ``_forward_recursive`` (FastMTP style), both matching vLLM:
         - Attention at step k >= 1 sees the step-0 KV (computed from verifier
           hidden states) for context positions <= anchor, plus only its own
           anchor's KV from earlier draft steps -- not a sequence-wide recursion.
         - Draft step k runs at position anchor + k (vLLM advances positions per
-          draft step; `constant_draft_positions` is False for MTP).
+          draft step; ``constant_draft_positions`` is False for MTP).
         Targets, step weights, loss and metrics are identical to the recursive path.
         """
         input_ids = input_ids.long()
@@ -707,37 +718,60 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
             metrics["loss_total"] = torch.tensor(1.0, device=device)
             return (all_preds, total_loss, metrics)
 
+        pad = -n % _FLEX_BLOCK_SIZE if self._attn_impl == "simple_flex_attention" else 0
+        n_pad = n + pad
+        padded_len = n_pad + effective_steps + 1
+        if padded_len > seq_len:
+            extra = padded_len - seq_len
+            input_ids = nn.functional.pad(input_ids, (0, extra))
+            hidden_states = nn.functional.pad(hidden_states, (0, 0, 0, extra))
+            position_ids = nn.functional.pad(position_ids, (0, extra))
+            if document_ids is not None:
+                document_ids = nn.functional.pad(document_ids, (0, extra), value=-1)
+            if loss_mask is not None:
+                loss_mask = nn.functional.pad(loss_mask, (0, extra), value=False)
+
         model_type = self.config.transformer_layer_config.model_type
-        text_pos, rotary_pos = _prepare_mtp_position_ids(position_ids, n, model_type)
-        doc = torch.cumsum(
-            (text_pos[0] == 0).to(torch.int32), dim=0
-        )  # packed docs restart at 0
+        text_pos, rotary_pos = _prepare_mtp_position_ids(
+            position_ids, n_pad, model_type
+        )
+        has_document_ids = document_ids is not None
+        if document_ids is None:
+            full_doc = torch.cumsum((position_ids[0] == 0).to(torch.int32), dim=0)
+        else:
+            full_doc = document_ids.reshape(-1).to(device=device, dtype=torch.int32)
+        doc = full_doc[:n_pad]
 
-        layer = self.mtp_layers[0]  # attention set to flex_attention by forward()
-        # The cache is read-only per step (see _TTTCache), so it is safe to keep it
-        # under gradient checkpointing.
-        layer._can_checkpoint_with_cache = True  # type: ignore[assignment]  # noqa: SLF001
-
-        kernel_options = _flex_kernel_options(device)
+        layer = self.mtp_layers[0]
+        kernel_options = None
         kv_k: list[torch.Tensor] = []
         kv_v: list[torch.Tensor] = []
         anchors: torch.Tensor | None = None
         run_correct: torch.Tensor | None = None
-        current_hidden = hidden_states[:, :n]
+        current_hidden = hidden_states[:, :n_pad]
+        attn_mask = self._create_mask_fn(
+            create_combined_mask_mod(doc, n_pad),
+            B=None,
+            H=None,
+            Q_LEN=n_pad,
+            KV_LEN=n_pad,
+            device=device,
+        )
         for step in range(effective_steps):
             step_text_pos = text_pos + step
             step_rotary_pos = rotary_pos + step
-            step_embeds = self.embed_tokens(input_ids[:, step + 1 : step + 1 + n])
+            step_embeds = self.embed_tokens(input_ids[:, step + 1 : step + 1 + n_pad])
             pos_emb = self.rotary_emb(current_hidden, step_rotary_pos)
             cache = _TTTCache(kv_k, kv_v)
+            extra = {"kernel_options": kernel_options} if kernel_options else {}
             mtp_output = layer(
                 hidden_states=current_hidden,
                 token_embeddings=step_embeds,
-                attention_mask=_ttt_block_mask(doc, n, step),
+                attention_mask=attn_mask,
                 position_ids=step_text_pos,
                 position_embeddings=pos_emb,
                 past_key_values=cache,
-                kernel_options=kernel_options,
+                **extra,
             )
             kv_k = [*kv_k, cache.new_k]
             kv_v = [*kv_v, cache.new_v]
@@ -747,9 +781,22 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
                 step_mask = loss_mask[:, step + 2 : step + 2 + n].bool()
             else:
                 step_mask = torch.ones_like(step_targets, dtype=torch.bool)
+            if has_document_ids:
+                # Keep targets inside the anchor's document (right padding is -1).
+                target_doc = torch.cat(
+                    [
+                        full_doc[step + 2 :],
+                        torch.full(
+                            (step + 2,), -1, dtype=full_doc.dtype, device=device
+                        ),
+                    ]
+                )[:n]
+                step_mask = (
+                    step_mask & (target_doc == full_doc[:n]) & (full_doc[:n] != -1)
+                )
             sel_targets = step_targets[step_mask]
             unreduced, sel_pred = self._head_ce_chunked(
-                mtp_output[step_mask], sel_targets
+                mtp_output[0, :n][step_mask[0]], sel_targets
             )
             all_preds.append(sel_pred)
 
@@ -772,6 +819,7 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
                 metrics[f"step_{step + 1}_acc_total"] = step_mask.sum().float()
 
             current_hidden = mtp_output
+            attn_mask = self._extend_attn_mask(attn_mask, n_pad)
 
         metrics["loss_sum"] = total_loss.detach().clone()
         metrics["loss_total"] = torch.tensor(1.0, device=device)
