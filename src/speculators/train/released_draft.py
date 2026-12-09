@@ -10,10 +10,17 @@ merge rules.
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
+import torch
+from safetensors import safe_open
+
 __all__ = ["read_released_draft_config"]
+
+# Layer-index prefix of the draft decoder ("layers.0.", "layers.12.", ...).
+_LAYER_KEY_RE = re.compile(r"^layers\.(\d+)\.")
 
 
 def read_released_draft_config(released_dir: str | Path) -> dict[str, Any]:
@@ -106,3 +113,81 @@ def read_released_draft_config(released_dir: str | Path) -> dict[str, Any]:
         "selector_rank": int(merged.get("selector_rank", 256)),
         "selector_top_k": int(merged.get("selector_top_k", 16)),
     }
+
+
+def _released_shard_paths(released_dir: Path) -> list[Path]:
+    """Weight files of a released checkpoint (sharded via index, or single)."""
+    index_path = released_dir / "model.safetensors.index.json"
+    if index_path.is_file():
+        weight_map = json.loads(index_path.read_text())["weight_map"]
+        return sorted({released_dir / name for name in set(weight_map.values())})
+    single = released_dir / "model.safetensors"
+    if single.is_file():
+        return [single]
+    raise ValueError(
+        f"--from-released: no model.safetensors (or shard index) under '{released_dir}'"
+    )
+
+
+def _shard_key_shape(handle: Any, key: str) -> tuple[int, ...]:
+    """Shape of ``key`` inside an open safetensors shard, without loading it."""
+    try:
+        return tuple(handle.get_slice(key).get_shape())
+    except Exception:  # noqa: BLE001 - older safetensors without slice access
+        return tuple(handle.get_tensor(key).shape)
+
+
+def _load_released_tensors(
+    model: torch.nn.Module,
+    shards: list[Path],
+    built_layers: int,
+) -> tuple[dict[str, torch.Tensor], list[str], list[str], list[str], int]:
+    """Load released tensors by exact name and shape.
+
+    Returns ``(usable, unknown, layer_reduction, shape_skipped, total)`` where
+    ``unknown`` are released keys the model does not define at all (always an
+    error), ``layer_reduction`` are keys of draft layers beyond ``built_layers``
+    (legitimate for a reduced-layer smoke profile), and ``shape_skipped`` are
+    keys that exist on both sides with different shapes.
+    """
+    own = model.state_dict()
+    usable: dict[str, torch.Tensor] = {}
+    unknown: list[str] = []
+    layer_reduction: list[str] = []
+    shape_skipped: list[str] = []
+    total = 0
+    for shard in shards:
+        with safe_open(str(shard), framework="pt", device="cpu") as handle:
+            for key in handle.keys():  # noqa: SIM118
+                total += 1
+                own_tensor = own.get(key)
+                if own_tensor is None:
+                    match = _LAYER_KEY_RE.match(key)
+                    if match and int(match.group(1)) >= built_layers:
+                        layer_reduction.append(key)
+                    else:
+                        unknown.append(key)
+                    continue
+                if tuple(own_tensor.shape) != _shard_key_shape(handle, key):
+                    shape_skipped.append(key)
+                    continue
+                usable[key] = handle.get_tensor(key)
+
+    result = model.load_state_dict(usable, strict=False)
+    if result.unexpected_keys:  # pragma: no cover - filtered by construction
+        raise RuntimeError(
+            "internal: shape-filtered released load produced unexpected keys "
+            f"{result.unexpected_keys[:5]}"
+        )
+    return usable, unknown, layer_reduction, shape_skipped, total
+
+
+def _nonfinite_tensors(
+    model: torch.nn.Module,
+) -> list[tuple[str, torch.Tensor]]:
+    """Floating-point parameters/buffers that still hold non-finite values."""
+    nonfinite: list[tuple[str, torch.Tensor]] = []
+    for name, tensor in list(model.named_parameters()) + list(model.named_buffers()):
+        if tensor.is_floating_point() and not torch.isfinite(tensor).all():
+            nonfinite.append((name, tensor))
+    return nonfinite
