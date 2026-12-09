@@ -918,8 +918,8 @@ def main(cfg: TrainConfig):  # noqa: C901
         fsdp_shard=args.fsdp_shard,
         fsdp_replicate_frozen=args.fsdp_replicate_frozen,
         gradient_checkpointing=args.gradient_checkpointing,
-        max_steps=args.max_steps,
         gradient_accumulation_steps=args.gradient_accumulation_steps,
+        max_steps=args.max_steps,
         total_seq_len=args.total_seq_len,
     )
     trainer = Trainer(draft_model, trainer_config, train_loader, val_loader)
