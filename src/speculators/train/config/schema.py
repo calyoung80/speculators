@@ -192,6 +192,24 @@ class DraftArgs(_Group):
         description="Attention implementation for draft layers. Use 'sdpa' or 'eager' "
         "for hardware that doesn't support flex attention.",
     )
+    # Declared last (after draft_attn_impl) so the flatten() key order of
+    # pre-existing runs is unchanged; only new runs emit this key.
+    from_released: str = Field(
+        default="",
+        description="Path to a *released* draft checkpoint in deploy (vLLM) format "
+        "(GLM-5.3 style, e.g. /mnt/cephfs/weight/GLM-5.3-DSpark, or a packed public "
+        "release such as UCloud GLM-5.2-FP8-DFlash): a flat qwen3-style config.json "
+        "plus model.safetensors, without speculators_config. The draft is built "
+        "from the released dimensions (layers, kv heads, aux target layers, "
+        "markov/conv/selector knobs), the released tensors load by exact "
+        "name+shape, and the verifier-owned tensors (embed_tokens/lm_head/"
+        "verifier_lm_head/verifier_norm) are rebuilt from "
+        "--verifier-name-or-path (packed releases that ship embed/lm_head get "
+        "them overwritten by the verifier rebuild). Mutually exclusive with "
+        "--from-pretrained and --draft-config. --num-layers defaults to the "
+        "released layer count; pass it explicitly only for reduced-layer smoke "
+        "profiles.",
+    )
 
 
 class DataArgs(_Group):
@@ -839,7 +857,12 @@ class TrainConfig(BaseSettings):
             self.draft.sliding_window_non_causal = self.speculator_type == "dflash2"
         if self.optimizer.muon_lr is None:
             self.optimizer.muon_lr = self.optimizer.lr
-        if self.draft.num_layers is None:
+        # With --from-released the layer count comes from the released
+        # checkpoint; resolving the generic default here would silently build
+        # 5 layers for a 6-layer release (DFlash2) and drop real tensors.
+        # num_layers therefore stays None (meaning "use the release") unless
+        # the user passes it explicitly for a reduced-layer smoke profile.
+        if self.draft.num_layers is None and not self.draft.from_released:
             self.draft.num_layers = 5 if is_dflash_family else 1
         if self.dflash.per_position_loss_weight is None:
             self.dflash.per_position_loss_weight = (
@@ -883,6 +906,36 @@ class TrainConfig(BaseSettings):
                 f"{FLEX_ATTENTION_BLOCK_SIZE} for eagle3 with "
                 f"--draft-attn-impl=simple_flex_attention, got "
                 f"{self.data.total_seq_len}"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_draft_init_source(self) -> "TrainConfig":
+        """The draft init sources are mutually exclusive: --from-pretrained
+        (saved speculator checkpoint), --draft-config (decoder config file) and
+        --from-released (deploy-format release) each fully determine how the
+        draft is built, so combining them would silently ignore one of them."""
+        selected = [
+            name
+            for name, value in (
+                ("--from-pretrained", self.draft.from_pretrained),
+                ("--draft-config", self.draft.draft_config),
+                ("--from-released", self.draft.from_released),
+            )
+            if value
+        ]
+        if len(selected) > 1:
+            raise ValueError(
+                f"draft init sources are mutually exclusive; got {sorted(selected)}"
+            )
+        if self.draft.from_released and self.speculator_type not in {
+            "dspark",
+            "dflash",
+            "dflash2",
+        }:
+            raise ValueError(
+                "--from-released is only supported for speculator_type "
+                f"'dspark', 'dflash' or 'dflash2', got {self.speculator_type!r}"
             )
         return self
 

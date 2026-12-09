@@ -39,6 +39,7 @@ from speculators.train.logger import (
     setup_metric_logger,
     setup_root_logger,
 )
+from speculators.train.released_draft import build_draft_from_released
 from speculators.train.trainer import Trainer, TrainerConfig
 from speculators.train.utils import resolve_mask_token_id
 from speculators.train.vocab_mapping import (
@@ -536,6 +537,11 @@ def build_draft_model(
       speculator config.
     * ``--draft-config``: take the decoder ``transformer_layer_config`` from a
       config file; build the rest of the speculator from the other CLI args.
+    * ``--from-released``: start from a *released deploy-format* draft (flat
+      qwen3-style config + tensors, no speculators_config). The draft config is
+      derived from the release, its tensors load by name+shape, and the
+      verifier-owned tensors (embed/lm_head/verifier_*) are rebuilt from
+      ``--verifier-name-or-path``.
     * neither: synthesize the decoder from the verifier config + CLI flags.
 
     MTP is special-cased: when not loading ``--from-pretrained``, it reuses the
@@ -543,6 +549,26 @@ def build_draft_model(
     extracts the native MTP head weights from the verifier, so the decoder-shaping
     flags and ``--draft-config`` do not apply.
     """
+    if getattr(args, "from_released", ""):
+        # Released deploy-format draft: the config comes from the release, the
+        # draft tensors load by name+shape, and verifier-owned tensors are
+        # rebuilt from --verifier-name-or-path. Production builds fail closed.
+        draft_model, _released_stats = build_draft_from_released(
+            speculator_type=args.speculator_type,
+            released_dir=args.from_released,
+            verifier_name_or_path=args.verifier_name_or_path,
+            t2d=t2d,
+            d2t=d2t,
+            draft_vocab_size=draft_vocab_size,
+            num_layers=getattr(args, "num_layers", None),
+            target_layer_ids=args.target_layer_ids,
+            draft_attn_impl=args.draft_attn_impl,
+            trust_remote_code=getattr(args, "trust_remote_code", False),
+            init_unloaded="error",
+        )
+        args.draft_vocab_size = draft_model.config.draft_vocab_size
+        return draft_model
+
     if args.from_pretrained:
         if is_config_only_dir(args.from_pretrained):
             logger.info(
