@@ -170,6 +170,7 @@ class DraftArgs(_Group):
     )
     sliding_window: int = Field(
         default=2048,
+        gt=0,
         description="Sliding window size for sliding window attention layers "
         "(default: 2048). All draft layers use sliding window by default (except mtp).",
     )
@@ -189,7 +190,7 @@ class DraftArgs(_Group):
     draft_attn_impl: Literal["simple_flex_attention", "sdpa", "eager"] = Field(
         default="simple_flex_attention",
         description="Attention implementation for draft layers. Use 'sdpa' or 'eager' "
-        "for hardware that doesn't support flex attention. Not supported for MTP.",
+        "for hardware that doesn't support flex attention.",
     )
 
 
@@ -312,10 +313,12 @@ class GenerationArgs(_Group):
 
 
 class LossArgs(_Group):
-    loss_implementation: Literal["fused", "eager"] = Field(
+    loss_implementation: Literal["fused", "eager", "fused_linear"] = Field(
         default="fused",
         description="Loss implementation to use; eager is for compatibility and "
-        "numerical validation and may OOM with DFlash-family models.",
+        "numerical validation and may OOM with DFlash-family models. "
+        "fused_linear (DFlash only) computes the loss from hidden states in row "
+        "chunks without materializing the draft logits.",
     )
     loss_fn: str | None = Field(
         default=None,
@@ -397,7 +400,10 @@ class SchedulerArgs(_Group):
         "(with a warning) when --scheduler-warmup-steps is also set.",
     )
     scheduler_total_steps: int | None = Field(
-        default=None, description="Total scheduler steps (default: inferred)."
+        default=None,
+        description="Total scheduler steps, measured in optimizer updates (default: "
+        "inferred). When gradient accumulation is enabled, an explicit value is not "
+        "automatically divided by gradient_accumulation_steps.",
     )
     scheduler_num_cosine_cycles: float = Field(
         default=0.5, description="Number of cosine cycles for the cosine scheduler."
@@ -431,6 +437,13 @@ class TrainerArgs(_Group):
         "parameters are fully replicated (DDP-like). Enable when the model does not "
         "fit in a single GPU's memory.",
     )
+    fsdp_replicate_frozen: bool = Field(
+        default=False,
+        description="When FSDP sharding is enabled, exclude frozen "
+        "(requires_grad=False) parameters from sharding so they are replicated "
+        "on every rank instead of all-gathered on every step. Uses more per-rank "
+        "memory to reduce communication. No effect unless fsdp_shard is set.",
+    )
     gradient_checkpointing: bool = Field(
         default=False,
         description="Enable gradient checkpointing on decoder layers to save "
@@ -442,6 +455,14 @@ class TrainerArgs(_Group):
         ge=1,
         description="Stop training after this many optimizer steps (counted across "
         "epochs). Useful for quick smoke runs. Default: run all epochs to completion.",
+    )
+    gradient_accumulation_steps: int = Field(
+        default=1,
+        ge=1,
+        description="Accumulate gradients over N microbatches before each optimizer "
+        "step (effective batch = per-step batch * N). The trailing partial window is "
+        "dropped each epoch. global_step, the LR scheduler, logging cadence, and "
+        "sub-epoch checkpoint cadence advance once per optimizer update.",
     )
 
     @field_validator("checkpoint_freq")
@@ -474,6 +495,13 @@ class LoggingArgs(_Group):
 class DFlashArgs(_Group):
     """Shared DFlash-family backbone knobs."""
 
+    causal_attention: bool | None = Field(
+        default=None,
+        description="Set causality for all DFlash-family draft layers when building "
+        "a fresh model. Saved as transformer_layer_config.is_causal for inference. "
+        "When unset, full-attention layers stay bidirectional and sliding-window "
+        "layers follow sliding_window_non_causal.",
+    )
     block_size: int | None = Field(
         default=None,
         description="Block size for DFlash model (default: 16 for dflash, 8 "
@@ -587,13 +615,6 @@ class XPressArgs(_Group):
         default=0.6,
         description="XPress: weight of the drafter-anchor loss on the backbone's "
         "own logits (keeps the co-trained Jacobi seed from decaying).",
-    )
-    ce_from_data: bool = Field(
-        default=False,
-        description="XPress: point the CE loss component at the DATA "
-        "tokens (the target's own continuation from regeneration) instead of the "
-        "teacher-argmax labels. Applies to the teacher-forced, consistency, and "
-        "anchor terms alike. Requires full verifier vocab.",
     )
     base_anchor_full_weight: bool = Field(
         default=False,
