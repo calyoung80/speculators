@@ -55,6 +55,19 @@ def test_next_epoch_reads_only_batches_in_flight(tmp_path: Path):
     assert loader._iterator._send_idx == num_requested  # type: ignore[union-attr]
 
 
+def test_iterator_close_drains_in_flight_without_waiting_for_next_epoch(
+    tmp_path: Path,
+):
+    """Closing an iterator releases prefetched slots before worker shutdown."""
+    loader = _slot_loader(tmp_path, num_records=64)
+    it = iter(loader)
+    next(it)
+    it.close()  # type: ignore[attr-defined]
+    assert loader._iterator._tasks_outstanding == 0  # type: ignore[union-attr]
+    # A fresh epoch must not deadlock on slots left behind by the closed one.
+    assert len(list(islice(loader, 2))) == 2
+
+
 def test_dropped_loader_is_freed(tmp_path: Path):
     loader = _slot_loader(tmp_path, num_records=8)
     assert len(list(islice(loader, 2))) == 2

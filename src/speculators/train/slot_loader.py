@@ -168,20 +168,26 @@ class SlotDataLoader(DataLoader):
     def __iter__(self) -> Iterator[BatchType]:  # type: ignore[override]
         self._release_in_flight()
         self.pool.reset_order()
-        for batch in super().__iter__():
-            item = batch.pop(SLOT_KEY, None)
-            if item is None:  # e.g. an empty placeholder batch, nothing to release
-                yield batch
-                continue
-            slot, written = item
-            buffers = self.pool.buffers(slot)
-            try:
-                yield {**batch, **{k: buffers[k].unsqueeze(0) for k in written}}
-            finally:
-                # The consumer asks for the next batch (or drops the iterator) only
-                # after queueing this batch's copy to the device, so an event
-                # recorded now completes once the slot is no longer read.
-                self._copied.put((_record_event(), slot))
+        try:
+            for batch in super().__iter__():
+                item = batch.pop(SLOT_KEY, None)
+                if item is None:  # e.g. an empty placeholder batch, nothing to release
+                    yield batch
+                    continue
+                slot, written = item
+                buffers = self.pool.buffers(slot)
+                try:
+                    yield {**batch, **{k: buffers[k].unsqueeze(0) for k in written}}
+                finally:
+                    # The consumer asks for the next batch (or drops the iterator) only
+                    # after queueing this batch's copy to the device, so an event
+                    # recorded now completes once the slot is no longer read.
+                    self._copied.put((_record_event(), slot))
+        finally:
+            # ``islice``/``--max-steps``/Ctrl-C may stop an epoch without asking
+            # for the next batch. Drain prefetched batches here so their slots
+            # return before DataLoader shuts down its blocked workers.
+            self._release_in_flight()
 
     def _release_in_flight(self) -> None:
         """Release the slots of the batches the previous epoch left in flight.
