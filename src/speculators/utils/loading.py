@@ -1,9 +1,10 @@
 import json
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any
 
 import torch
-from huggingface_hub import hf_hub_download
+from huggingface_hub import HfApi, hf_hub_download
 from huggingface_hub.errors import EntryNotFoundError
 from loguru import logger
 from safetensors import safe_open
@@ -18,8 +19,9 @@ _WEIGHT_ALIASES: dict[str, list[str]] = {
         "tok_embeddings.weight",
         "llm.embed.weight",
         "backbone.embeddings.weight",  # HF Mamba-backbone (NemotronH, Mamba, ...)
+        "embed.weight",  # DeepSeek V4
     ],
-    "lm_head.weight": ["output.weight", "llm.unembed.weight"],
+    "lm_head.weight": ["output.weight", "llm.unembed.weight", "head.weight"],
     "model.norm.weight": [
         "llm.norm.weight",
         # HF Mamba-backbone final norm (NemotronH, Mamba, ...); before bare
@@ -85,6 +87,8 @@ def list_checkpoint_keys(
     :return: List of tensor key names present in the checkpoint.
     """
     checkpoint_dir = Path(checkpoint_dir)
+    if not checkpoint_dir.is_dir():
+        raise FileNotFoundError(f"Checkpoint directory not found: {checkpoint_dir}")
 
     index_names = (index_name,) if index_name else SAFETENSORS_INDEX_NAMES
     for name in index_names:
@@ -109,13 +113,12 @@ def load_model_layers(
     layer_names: list[str], model_path: str
 ) -> dict[str, torch.Tensor]:
     """
-    Load one or more named tensors from a HF repo using safetensors shards.
-    Supports both exact keys and suffix pattern matching.
+    Load one or more named tensors from a local directory or HF repo using
+    safetensors checkpoints. Supports both exact keys and suffix pattern matching.
 
     :param layer_names: list of tensor names or suffix patterns to load, e.g.
     ["model.embed_tokens.weight", "lm_head.weight"]
-    :param model_path: either a local directory of huggingface model
-    containing model.safetensors.index
+    :param model_path: local checkpoint directory or HuggingFace repo id
     :return: dict mapping input names/patterns to loaded tensors
     """
     # download the index file or build weight map for single-file models
@@ -134,10 +137,11 @@ def load_model_layers(
             f"({', '.join(SAFETENSORS_INDEX_NAMES)}). "
             "Checking for `model.safetensors` instead."
         )
-        model_file = _resolve_file(model_path, "model.safetensors")
-        # Build virtual weight map for single-file models
-        with safe_open(model_file, framework="pt", device="cpu") as f:
-            weight_map = dict.fromkeys(f.keys(), "model.safetensors")
+        single_file_name = (
+            source_path.name if Path(model_path).is_dir() else "model.safetensors"
+        )
+        with safe_open(source_path, framework="pt", device="cpu") as f:
+            weight_map = dict.fromkeys(f.keys(), single_file_name)
 
     # Resolve names: try exact match, then suffix match, then known aliases
     name_to_key = {}  # Maps input name to actual checkpoint key
@@ -160,29 +164,78 @@ def load_model_layers(
     # fetch each required shard and extract only the requested tensors
     out: dict[str, Any] = {}
     for shard_file, name_key_pairs in shard_to_names.items():
-        shard_path = _resolve_file(model_path, shard_file)
+        shard_path = _resolve_file(model_path, shard_file) if is_index else source_path
         with safe_open(shard_path, framework="pt", device="cpu") as f:
             for name, key in name_key_pairs:
                 out[name] = f.get_tensor(key)
     return out
 
 
-def _resolve_file(model_path: str, file_name: str) -> Path:
+def _resolve_file(
+    model_path: str | Path,
+    file_name: str,
+    fallback_glob: str | None = None,
+) -> Path:
     """
-    If model_path is a local directory, return path/<filename> if it exists.
-    Otherwise treat model_path as a HF repo_id and download with hf_hub_download.
+    Resolve a file from a local directory or HuggingFace Hub repo.
+
+    Checks ``file_name`` first. When it is absent and ``fallback_glob`` is
+    provided, falls back to matching that pattern. Standard safetensors
+    filenames also use their corresponding glob when resolving a Hub repo.
+    Matching is limited to root-level files and requires a single match.
 
     :param model_path: local directory or HF repo_id
-    :param file_name: filename to look for or download
+    :param file_name: exact filename to look for or download
+    :param fallback_glob: optional glob pattern tried when ``file_name`` is
+        missing
     :return: local path to the resolved file
     """
     model_path_obj = Path(model_path)
     if model_path_obj.is_dir():
         logger.info("Loading from local directory: {}", model_path)
         p = model_path_obj / file_name
-        if not p.exists():
-            raise FileNotFoundError(f"Expected local file missing: {p}")
-        return p
+        if p.is_file():
+            return p
+        if fallback_glob is not None:
+            matches = sorted(
+                m for m in model_path_obj.glob(fallback_glob) if m.is_file()
+            )
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                matched = ", ".join(str(m.relative_to(model_path_obj)) for m in matches)
+                raise ValueError(
+                    f"Multiple files matching '{fallback_glob}' found in "
+                    f"{model_path_obj}: {matched}. "
+                    "Multiple matching files are not supported."
+                )
+            raise FileNotFoundError(
+                f"Expected local file missing: {p} "
+                f"(and no file matching '{fallback_glob}' found in {model_path_obj})"
+            )
+        raise FileNotFoundError(f"Expected local file missing: {p}")
+
     # Treat as repo_id on the Hub
-    logger.info(f"Loading from huggingface directory: {model_path}: {file_name}")
-    return Path(hf_hub_download(repo_id=model_path, filename=file_name))
+    repo_id = str(model_path)
+    logger.info(f"Loading from huggingface directory: {repo_id}: {file_name}")
+    try:
+        return Path(hf_hub_download(repo_id=repo_id, filename=file_name))
+    except EntryNotFoundError as error:
+        if fallback_glob is None:
+            raise
+
+        repo_files = HfApi().list_repo_files(repo_id)
+        root_files = [filename for filename in repo_files if "/" not in filename]
+
+        remote_matches = sorted(
+            filename for filename in root_files if fnmatchcase(filename, fallback_glob)
+        )
+        if len(remote_matches) == 1:
+            return Path(hf_hub_download(repo_id=repo_id, filename=remote_matches[0]))
+        if len(remote_matches) > 1:
+            raise ValueError(
+                f"Multiple files matching '{fallback_glob}' found in {repo_id}: "
+                f"{', '.join(remote_matches)}. "
+                "Multiple matching files are not supported."
+            ) from error
+        raise error

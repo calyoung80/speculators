@@ -251,7 +251,7 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
             tc.hidden_size,
             eps=tc.rms_norm_eps,  # type: ignore[arg-type]
         )
-        self.verifier_norm.weight.requires_grad = False
+        self.verifier_norm.requires_grad_(False)
         # The layer only reads the prefix KV (see _TTTCache), so it may keep the
         # cache under gradient checkpointing.
         self.mtp_layers[0]._can_checkpoint_with_cache = True  # type: ignore[assignment]  # noqa: SLF001
@@ -583,16 +583,25 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
 
         all_logits: list[torch.Tensor] = []
         total_loss = torch.tensor(0.0, device=device)
+        loss_total = torch.zeros((), device=device, dtype=torch.int64)
         metrics: dict[str, float | torch.Tensor] = {}
 
         # Uniform valid_len keeps tensor shapes identical across loop
         # iterations, which torch.compile requires for stable codegen.
         # Cap steps so short sequences still produce partial results.
         effective_steps = min(num_steps, max(0, seq_len - 2))
+        if effective_steps < num_steps:
+            zero_count = torch.zeros((), device=device, dtype=torch.int64)
+            for step in range(effective_steps, num_steps):
+                metrics[f"loss_step_{step}"] = total_loss.detach()
+                metrics[f"accept_pos_{step + 1}_sum"] = zero_count
+                metrics[f"accept_pos_{step + 1}_total"] = zero_count
+                metrics[f"step_{step + 1}_acc_sum"] = zero_count
+                metrics[f"step_{step + 1}_acc_total"] = zero_count
         valid_len = seq_len - effective_steps - 1
         if valid_len <= 0 or effective_steps == 0:
             metrics["loss_sum"] = total_loss.detach().clone()
-            metrics["loss_total"] = torch.tensor(1.0, device=device)
+            metrics["loss_total"] = loss_total
             return (all_logits, total_loss, metrics)
 
         step_pos_ids, rotary_step_pos_ids = _prepare_mtp_position_ids(
@@ -648,8 +657,10 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
 
             weight = step_weights[step] if step_weights is not None else 1.0
             valid_count = step_mask.sum()
-            step_loss = weight * unreduced.sum() / valid_count.clamp(min=1)
+            step_sum = weight * unreduced.sum()
+            step_loss = step_sum / valid_count.clamp(min=1)
             total_loss = total_loss + step_loss
+            loss_total += valid_count
             metrics[f"loss_step_{step}"] = step_loss.detach().clone()
 
             with torch.no_grad():
@@ -661,17 +672,15 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
                 # Teacher-forced step inputs equal the drafted tokens whenever all
                 # earlier steps are correct, so this cumulative rate matches vLLM's
                 # spec_decode_num_accepted_tokens_per_pos / num_drafts.
-                metrics[f"accept_pos_{step + 1}_sum"] = (
-                    (run_correct & anchors).sum().float()
-                )
-                metrics[f"accept_pos_{step + 1}_total"] = anchors.sum().float()
-                metrics[f"step_{step + 1}_acc_sum"] = correct.sum().float()
-                metrics[f"step_{step + 1}_acc_total"] = step_mask.sum().float()
+                metrics[f"accept_pos_{step + 1}_sum"] = (run_correct & anchors).sum()
+                metrics[f"accept_pos_{step + 1}_total"] = anchors.sum()
+                metrics[f"step_{step + 1}_acc_sum"] = correct.sum()
+                metrics[f"step_{step + 1}_acc_total"] = valid_count
 
             current_hidden = mtp_output
 
         metrics["loss_sum"] = total_loss.detach().clone()
-        metrics["loss_total"] = torch.tensor(1.0, device=device)
+        metrics["loss_total"] = loss_total
 
         return (all_logits, total_loss, metrics)
 
@@ -710,12 +719,21 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
 
         all_preds: list[torch.Tensor] = []
         total_loss = torch.tensor(0.0, device=device)
+        loss_total = torch.zeros((), device=device, dtype=torch.int64)
         metrics: dict[str, float | torch.Tensor] = {}
         effective_steps = min(num_steps, max(0, seq_len - 2))
+        if effective_steps < num_steps:
+            zero_count = torch.zeros((), device=device, dtype=torch.int64)
+            for step in range(effective_steps, num_steps):
+                metrics[f"loss_step_{step}"] = total_loss.detach()
+                metrics[f"accept_pos_{step + 1}_sum"] = zero_count
+                metrics[f"accept_pos_{step + 1}_total"] = zero_count
+                metrics[f"step_{step + 1}_acc_sum"] = zero_count
+                metrics[f"step_{step + 1}_acc_total"] = zero_count
         n = seq_len - effective_steps - 1
         if n <= 0 or effective_steps == 0:
             metrics["loss_sum"] = total_loss.detach().clone()
-            metrics["loss_total"] = torch.tensor(1.0, device=device)
+            metrics["loss_total"] = loss_total
             return (all_preds, total_loss, metrics)
 
         pad = -n % _FLEX_BLOCK_SIZE if self._attn_impl == "simple_flex_attention" else 0
@@ -801,8 +819,11 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
             all_preds.append(sel_pred)
 
             weight = step_weights[step] if step_weights is not None else 1.0
-            step_loss = weight * unreduced.sum() / step_mask.sum().clamp(min=1)
+            valid_count = step_mask.sum()
+            step_sum = weight * unreduced.sum()
+            step_loss = step_sum / valid_count.clamp(min=1)
             total_loss = total_loss + step_loss
+            loss_total += valid_count
             metrics[f"loss_step_{step}"] = step_loss.detach().clone()
 
             with torch.no_grad():
@@ -811,18 +832,16 @@ class MTPDraftModel(DraftVocabMixin, SpeculatorModel):
                 if anchors is None:
                     anchors = step_mask
                 run_correct = correct if run_correct is None else run_correct & correct
-                metrics[f"accept_pos_{step + 1}_sum"] = (
-                    (run_correct & anchors).sum().float()
-                )
-                metrics[f"accept_pos_{step + 1}_total"] = anchors.sum().float()
-                metrics[f"step_{step + 1}_acc_sum"] = correct.sum().float()
-                metrics[f"step_{step + 1}_acc_total"] = step_mask.sum().float()
+                metrics[f"accept_pos_{step + 1}_sum"] = (run_correct & anchors).sum()
+                metrics[f"accept_pos_{step + 1}_total"] = anchors.sum()
+                metrics[f"step_{step + 1}_acc_sum"] = correct.sum()
+                metrics[f"step_{step + 1}_acc_total"] = valid_count
 
             current_hidden = mtp_output
             attn_mask = self._extend_attn_mask(attn_mask, n_pad)
 
         metrics["loss_sum"] = total_loss.detach().clone()
-        metrics["loss_total"] = torch.tensor(1.0, device=device)
+        metrics["loss_total"] = loss_total
         return (all_preds, total_loss, metrics)
 
     @classmethod
