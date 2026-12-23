@@ -19,6 +19,7 @@ copy is required.
 | File | Purpose |
 | --- | --- |
 | `run_ascend910b.sh` | Generic launcher for all algorithms and both transports |
+| `smoke_qwen3_8b_all.sh` | Smoke all generic algorithms on Qwen3-8B |
 | `qwen3_5_8b_mtp_file.sh` | Qwen3.5-8B MTP, offline file backend |
 | `qwen3_5_8b_mtp_mooncake.sh` | Qwen3.5-8B MTP, online Mooncake backend |
 | `glm_5_3_flash_glm_mtp_file.sh` | GLM-5.3-Flash native MTP, offline file backend |
@@ -135,7 +136,23 @@ step is required. The wrappers default to `FREEZE_ROUTED_EXPERTS=1` and
 `GRADIENT_CHECKPOINTING=1` for the 8.6B head on 60GB dies. Use `EXTRA_ARGS="--fsdp-shard"`
 with `NPROC=2` if the remaining parameters still do not fit.
 
-## 4. Any algorithm
+## 4. Qwen3-8B all-algorithm smoke
+
+Qwen3-8B is the smoke verifier for the generic algorithms. `MTP` and
+`glm_mtp` are excluded because they require a native MTP head (use
+Qwen3.5-8B / GLM-5.3-Flash respectively).
+
+```bash
+MODEL_PATH=/mnt/models/Qwen3-8B DATA_PATH=./output/smoke_qwen3_8b \
+TARGET_LAYER_IDS="2 18 33" \
+  bash examples/train/ascend910b/smoke_qwen3_8b_all.sh
+```
+
+Default `SMOKE_MODE=dry-run` builds each draft, saves an initialized checkpoint,
+and exits before data loading. Set `SMOKE_MODE=train` (with prepared data) to run
+one optimizer step per algorithm. Use `ALGORITHMS="dflash dspark"` for a subset.
+
+## 5. Any algorithm
 
 ```bash
 MODEL_PATH=/mnt/models/Qwen3.5-8B \
@@ -160,7 +177,7 @@ Common overrides: `NUM_LAYERS`, `DRAFT_VOCAB_SIZE`, `DRAFT_ARCH`,
 For GLM-5.3-Flash dense-MLA DSpark/DFlash, set `DRAFT_ARCH=dense_mla` and
 `DRAFT_VOCAB_SIZE` if a reduced vocabulary is used.
 
-## 5. Post-training
+## 6. Post-training
 
 - Qwen MTP: `speculators stitch-mtp <checkpoint> <verifier> --output-path <dir>`.
 - Other algorithms: `speculators convert` / standard checkpoint loading; see
