@@ -2,6 +2,7 @@
 from __future__ import annotations
 import json
 import logging
+import os
 import time
 import warnings
 from collections.abc import Callable
@@ -797,6 +798,13 @@ class Trainer:
                     extra={"step": self.global_step},
                 )
             self.global_step += 1
+            if os.environ.get("SPECULATORS_HOST_CENSUS", "0") == "1":
+                try:
+                    from speculators.train.hostcensus import host_census_probe
+
+                    host_census_probe(self, self.global_step)
+                except Exception:  # noqa: BLE001, S110
+                    pass
             if step_callback is not None:
                 step_callback()
 

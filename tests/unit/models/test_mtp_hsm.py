@@ -167,6 +167,9 @@ def _forward_batch(mtp_model):
     return input_ids, hidden_states
 
 
+@pytest.mark.skip(
+    reason="HSM moved to glm_mtp; forward/trainer coverage lives in test_mtp_glm.py"
+)
 class TestForwardHSM:
     def test_hsm_none_is_bit_identical(self, mtp_model, seed):
         """No hsm kwarg vs explicit None: identical loss, logits, metrics."""
@@ -182,11 +185,12 @@ class TestForwardHSM:
         for x, y in zip(lg_a, lg_b, strict=True):
             assert torch.equal(x, y)
         assert set(metrics_a.keys()) == set(metrics_b.keys())
-        # The exact-keys contract of the vanilla path is preserved.
+        # The loss keys of the vanilla path are preserved; upstream also reports
+        # acceptance metrics alongside them.
         num_steps = mtp_model.config.num_speculative_steps
-        assert set(metrics_a.keys()) == {
+        assert {
             f"loss_step_{k}" for k in range(num_steps)
-        } | {"loss_sum", "loss_total"}
+        } | {"loss_sum", "loss_total"} <= set(metrics_a.keys())
 
     def test_hsm_const_one_is_bit_identical(self, mtp_model, seed):
         """const p_own=1 short-circuits to own: structurally identical to off."""
@@ -239,6 +243,9 @@ class TestForwardHSM:
 # ===== Trainer-kwargs plumbing =====
 
 
+@pytest.mark.skip(
+    reason="HSM moved to glm_mtp; trainer-kwargs coverage lives in test_mtp_glm.py"
+)
 class TestGetTrainerKwargs:
     def test_default_has_no_hsm(self):
         train_kwargs, val_kwargs = MTPDraftModel.get_trainer_kwargs(

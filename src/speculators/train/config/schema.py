@@ -207,6 +207,13 @@ class DraftArgs(_Group):
         description="Override dense_mla draft KV LoRA rank (default: copy verifier "
         "kv_lora_rank).",
     )
+    from_released: str = Field(
+        default="",
+        description="Path to a released deploy-format draft checkpoint (flat "
+        "qwen3-style config.json plus tensors, no speculators_config). Supported "
+        "for dspark/dflash/dflash2. Mutually exclusive with --from-pretrained "
+        "and --draft-config.",
+    )
 
 
 class DataArgs(_Group):
@@ -973,7 +980,7 @@ class TrainConfig(BaseSettings):
             self.draft.sliding_window_non_causal = self.speculator_type == "dflash2"
         if self.optimizer.muon_lr is None:
             self.optimizer.muon_lr = self.optimizer.lr
-        if self.draft.num_layers is None:
+        if self.draft.num_layers is None and not self.draft.from_released:
             self.draft.num_layers = 5 if is_dflash_family else 1
         if self.dflash.per_position_loss_weight is None:
             self.dflash.per_position_loss_weight = (
@@ -1045,6 +1052,33 @@ class TrainConfig(BaseSettings):
                 f"{FLEX_ATTENTION_BLOCK_SIZE} for eagle3 with "
                 f"--draft-attn-impl=simple_flex_attention, got "
                 f"{self.data.total_seq_len}"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _validate_draft_init_source(self) -> "TrainConfig":
+        """The draft init sources are mutually exclusive."""
+        selected = [
+            name
+            for name, value in (
+                ("--from-pretrained", self.draft.from_pretrained),
+                ("--draft-config", self.draft.draft_config),
+                ("--from-released", self.draft.from_released),
+            )
+            if value
+        ]
+        if len(selected) > 1:
+            raise ValueError(
+                f"draft init sources are mutually exclusive; got {sorted(selected)}"
+            )
+        if self.draft.from_released and self.speculator_type not in {
+            "dspark",
+            "dflash",
+            "dflash2",
+        }:
+            raise ValueError(
+                "--from-released is only supported for speculator_type "
+                f"'dspark', 'dflash' or 'dflash2', got {self.speculator_type!r}"
             )
         return self
 
