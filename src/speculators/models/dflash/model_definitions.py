@@ -1,10 +1,8 @@
-from typing import TYPE_CHECKING
-
 import torch
 from torch import nn
+from transformers import PretrainedConfig
 from transformers.cache_utils import Cache
 from transformers.models.qwen3.modeling_qwen3 import (
-    ALL_ATTENTION_FUNCTIONS,
     FlashAttentionKwargs,
     GradientCheckpointingLayer,
     Qwen3Config,
@@ -14,8 +12,34 @@ from transformers.models.qwen3.modeling_qwen3 import (
 )
 from typing_extensions import Unpack
 
-if TYPE_CHECKING:
-    from collections.abc import Callable
+from speculators.models.attention import ALL_ATTENTION_FUNCTIONS
+
+
+def _run_attention(
+    module,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask,
+    **kwargs,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Execute projected Q/K/V through the configured attention backend."""
+    implementation = module.config._attn_implementation or "eager"  # noqa: SLF001
+    if implementation == "eager":
+        attention_fn = eager_attention_forward
+    else:
+        attention_fn = ALL_ATTENTION_FUNCTIONS[implementation]
+        kwargs["sliding_window"] = module.sliding_window
+    return attention_fn(
+        module,
+        query,
+        key,
+        value,
+        attention_mask,
+        dropout=module.attention_dropout if module.training else 0.0,
+        scaling=module.scaling,
+        **kwargs,
+    )
 
 from . import deep_profile as dp  # [DEEP_PROFILE]
 
@@ -174,11 +198,15 @@ class Qwen3DFlashAttention(nn.Module):
         return attn_output, attn_weights
 
 
-class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
-    def __init__(self, config: Qwen3Config, layer_idx: int):
+class DFlashDecoderLayer(GradientCheckpointingLayer):
+    """Shared dense block; concrete decoders supply dual-source attention."""
+
+    attention_class: type[nn.Module]
+
+    def __init__(self, config: PretrainedConfig, layer_idx: int):
         super().__init__()
         self.hidden_size = config.hidden_size
-        self.self_attn = Qwen3DFlashAttention(config=config, layer_idx=layer_idx)
+        self.self_attn = self.attention_class(config=config, layer_idx=layer_idx)
         self.mlp = Qwen3MLP(config)
         self.input_layernorm = Qwen3RMSNorm(config.hidden_size, eps=config.rms_norm_eps)  # type: ignore[arg-type]
         self.post_attention_layernorm = Qwen3RMSNorm(
@@ -230,3 +258,9 @@ class Qwen3DFlashDecoderLayer(GradientCheckpointingLayer):
         dp.end("mlp")
         dp.end("layer_total")
         return residual + hidden_states  # type: ignore[operator]
+
+
+class Qwen3DFlashDecoderLayer(DFlashDecoderLayer):
+    """DFlash dense block with grouped-query attention."""
+
+    attention_class = Qwen3DFlashAttention
