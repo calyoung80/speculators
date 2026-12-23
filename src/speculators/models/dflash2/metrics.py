@@ -40,7 +40,7 @@ class SelectorTrainingOutput(NamedTuple):
 def selector_training_candidates(
     candidate_ids: torch.Tensor,  # [*, top_k]
     target_ids: torch.Tensor,  # [*]
-    miss_policy: str = "replace",
+    miss_policy: str = "strict",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Build selector candidates under the configured gold-miss policy."""
     top_k = candidate_ids.shape[-1]
@@ -103,8 +103,7 @@ def compute_selector_loss(
 ) -> torch.Tensor:
     """Compute selector CE, optionally excluding positions with a top-K miss.
 
-    The original DFlash ``loss_mask`` remains the reduction denominator. In
-    strict mode, ``selector_valid_mask`` masks selector-loss positions only.
+    In strict mode, ``selector_valid_mask`` masks selector-loss positions only.
     """
     pos_idx, decay_fn = block_positions_and_loss_decay(
         loss_mask,
@@ -235,7 +234,7 @@ def compute_metrics(
     selector_loss_alpha: float = 1.0,
     per_position_loss_weight: str = "fixed-exp-decay",
     dpace_alpha: float = 0.5,
-    selector_miss_policy: str = "replace",
+    selector_miss_policy: str = "strict",
 ) -> tuple[torch.Tensor, dict[str, Any]]:
     """Combine the unary DFlash objective with the selector objective."""
     if selector_miss_policy not in {"replace", "strict"}:
@@ -283,9 +282,9 @@ def compute_metrics(
     )
     loss = unary_loss + selector_loss_alpha * selector.loss
 
-    metrics["unary_loss_sum"] = unary.loss_sum
+    metrics["unary_loss_sum"] = unary.loss.detach()
     metrics["unary_loss_total"] = unary.token_count
-    metrics["selector_loss_sum"] = selector.loss_sum
+    metrics["selector_loss_sum"] = selector.loss.detach()
     metrics["selector_loss_total"] = selector.token_count
 
     with torch.no_grad():
@@ -300,7 +299,7 @@ def compute_metrics(
         selector_correct = selected_matches_target & correction.contains_target
         metrics.update(
             compute_base_metrics(
-                unary.loss_sum + selector_loss_alpha * selector.loss_sum,
+                loss.detach(),
                 unary.term_loss_sums,
                 unary.token_count,
                 selector_correct,
