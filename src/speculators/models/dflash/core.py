@@ -81,7 +81,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
     aux_outputs: ClassVar[tuple[str, ...]] = ()
     config_class: ClassVar[type[DFlashSpeculatorConfig]] = DFlashSpeculatorConfig  # type: ignore[misc]
     supports_gradient_checkpointing = True  # noqa: D003  # Qwen3DFlashDecoderLayer inherits GradientCheckpointingLayer
-    _no_split_modules = ["Qwen3DFlashDecoderLayer"]
+    _no_split_modules = ["Qwen3DFlashDecoderLayer", "DFlashMLADecoderLayer"]
     # DFlash-family drafts shard the sequence *inside* the model: the trainer
     # keeps the full batch because anchor blocks may straddle SP boundaries and
     # the verifier target gather needs the full verifier hidden states.
@@ -768,7 +768,12 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         inputs, layout = self.prepare_backbone_inputs(
             hidden_states, input_ids, loss_mask, document_ids, position_ids, max_anchors
         )
-        hidden = self.backbone(*inputs, **backbone_kwargs)
+        output = self.backbone(
+            *inputs,
+            aux_outputs=self.aux_outputs,
+            **self._backbone_kwargs(layout, input_ids),
+            **backbone_kwargs,
+        )
         dp.begin("norm_lm_head")  # [DEEP_PROFILE]
         logits = (
             self.lm_head(output.hidden)

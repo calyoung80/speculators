@@ -471,38 +471,14 @@ def _sum_elementwise_loss(
     pos_idx: torch.Tensor,  # shape: [1, seq_len]
     decay_fn: Callable[..., torch.Tensor] | None,
 ) -> torch.Tensor:
-    """Mask, optionally decay, and average a per-position loss (see
-    ``loss_function``).
-
-    Under sequence parallelism each rank owns only a slice of the sequence, so
-    the numerator (masked/decayed loss sum) and the raw token count are summed
-    across the SP group *before* the epsilon is added. Adding the epsilon first
-    would give every rank its own ``eps`` and inflate the global denominator by
-    ``sp_size * eps``.
-    """
-    loss_mask_f = loss_mask.to(elementwise_loss.dtype)
-    weighted = elementwise_loss * loss_mask_f
+    """Sum the masked, optionally position-weighted token losses."""
+    loss_mask = loss_mask.to(elementwise_loss.dtype)
+    elementwise_loss = elementwise_loss * loss_mask
 
     if decay_fn is not None:
-        decay_mult = decay_fn(pos_idx.to(weighted.dtype), elementwise_loss=weighted)
-        weighted = weighted * decay_mult
+        decay_mult = decay_fn(
+            pos_idx.to(elementwise_loss.dtype), elementwise_loss=elementwise_loss
+        )
+        elementwise_loss = elementwise_loss * decay_mult
 
-    numerator = torch.sum(weighted, dim=1)  # shape: [1]
-    denominator = torch.sum(loss_mask_f, dim=1)  # shape: [1], raw count
-
-    if _sp_size() > 1:
-        from speculators.train.sequence_parallel import sp_ratio_reduce  # noqa: PLC0415
-
-        numerator, denominator = sp_ratio_reduce(numerator, denominator)
-
-    batch_loss = numerator / (denominator + _LOSS_REDUCTION_EPS)  # shape: [1]
-    return batch_loss.mean()  # shape: []
-
-
-def _sp_size() -> int:
-    """Sequence-parallel degree, or 1 when the training package is not imported."""
-    try:
-        from speculators.train.distributed import get_sp_size  # noqa: PLC0415
-    except Exception:  # noqa: BLE001  # pragma: no cover - train extras not installed
-        return 1
-    return get_sp_size()
+    return elementwise_loss.sum()

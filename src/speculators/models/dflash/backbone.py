@@ -119,5 +119,5 @@ class DFlashBackbone(nn.Module):
         dp.begin("norm")  # [DEEP_PROFILE]
         hidden = self.norm(hidden)
         dp.end("norm")
-        return hidden
+        return BackboneOutput(hidden, aux)
         # shape: [1, num_blocks * block_size, hidden_size]
