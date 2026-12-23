@@ -52,17 +52,23 @@ logging.getLogger("httpx").setLevel(logging.WARNING)  # silence per-request HTTP
 
 
 def _all_reduce_metrics(metrics: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Sum *metrics* across ranks with a single collective.
+    """Sum packed FP32 values and INT64 counts across ranks.
 
-    Used by both the training and validation metric reductions. Values are
-    returned as float tensors in the same key order.
+    Metric producers must emit the same keys and dtype families on every rank.
     """
-    if not metrics:
-        return {}
-    keys = list(metrics)
-    stacked = torch.stack([metrics[k].float().reshape(()) for k in keys])
-    dist.all_reduce(stacked, op=dist.ReduceOp.SUM)
-    return dict(zip(keys, stacked, strict=True))
+    float_keys: list[str] = []
+    int_keys: list[str] = []
+    for key in sorted(metrics):
+        keys = float_keys if metrics[key].is_floating_point() else int_keys
+        keys.append(key)
+
+    reduced: dict[str, torch.Tensor] = {}
+    for keys, dtype in ((float_keys, torch.float32), (int_keys, torch.int64)):
+        if keys:
+            packed = torch.stack([metrics[k].reshape(()) for k in keys]).to(dtype)
+            dist.all_reduce(packed, op=dist.ReduceOp.SUM)
+            reduced.update(zip(keys, packed, strict=True))
+    return reduced
 
 
 class _StepTimer:
@@ -189,11 +195,13 @@ class TrainerConfig(NamedTuple):
     optimizer: Literal["adamw", "muon"] = "adamw"
     optimizer_implementation: Literal["fused", "eager"] = "fused"
     weight_decay: float = 0.01
+    max_grad_norm: float = 1.0
     muon_lr: float = 0.02
     muon_momentum: float = 0.95
     muon_weight_decay: float = 0.1
     muon_ns_steps: int = 5
     muon_adjust_lr_fn: str = "match_rms_adamw"
+    muon_fsdp_whole_matrix: bool = False
     scheduler_type: Literal["linear", "cosine", "none"] = "linear"
     scheduler_warmup_steps: int | None = None
     scheduler_warmup_ratio: float | None = None
@@ -212,6 +220,7 @@ class TrainerConfig(NamedTuple):
     skip_grad_clip: bool = False
     max_steps: int | None = None
     gradient_accumulation_steps: int = 1
+    total_seq_len: int = 8192
 
 
 def _resolve_scheduler_steps(
@@ -740,12 +749,12 @@ class Trainer:
                 torch.nn.utils.clip_grad_norm_(self.model.parameters(), 1.0)
 
             metrics["error_records_sum"] = torch.full(
-                (), batch["error_records"], dtype=torch.float32, device=loss.device
+                (), batch["error_records"], dtype=torch.int64, device=loss.device
             )
             metrics["error_records_total"] = torch.full(
                 (),
-                1.0 if self.rank == 0 else 0,
-                dtype=torch.float32,
+                int(self.rank == 0),
+                dtype=torch.int64,
                 device=loss.device,
             )
 
@@ -769,7 +778,9 @@ class Trainer:
 
                 metrics = {k: v.item() for k, v in metrics.items()}
                 world_size = dist.get_world_size() if self.is_distributed else 1
-                metrics = normalize_counted_metrics(metrics, world_size)
+                metrics = normalize_counted_metrics(
+                    metrics, world_size, num_batches=accum
+                )
                 lr_info = (
                     current_lrs
                     if len(current_lrs) > 1
@@ -843,7 +854,7 @@ class Trainer:
                 self.device_type, dtype=self.config.hidden_states_dtype
             ):
                 _draft_tokens, _loss, metrics = self.model(
-                    **gpu_batch, **(self.config.val_call_kwargs or {})
+                    **gpu_batch, **self._model_call_kwargs(self.config.val_call_kwargs)
                 )
 
             for k, v in metrics.items():
@@ -857,8 +868,9 @@ class Trainer:
             val_metrics = {k: v.item() for k, v in accumulated.items()}
 
         world_size = dist.get_world_size() if self.is_distributed else 1
-        val_metrics = {k: v / num_batches for k, v in val_metrics.items()}
-        val_metrics = normalize_counted_metrics(val_metrics, world_size)
+        val_metrics = normalize_counted_metrics(
+            val_metrics, world_size, num_batches=num_batches
+        )
         val_metrics = {f"{k}_epoch": v for k, v in val_metrics.items()}
 
         metric_logger.info(

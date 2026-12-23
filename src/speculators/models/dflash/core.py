@@ -11,7 +11,7 @@ from transformers import PretrainedConfig
 from speculators.losses import LossConfig, resolve_loss_config
 from speculators.model import DraftVocabMixin, SpeculatorModel
 from speculators.models.attention import create_float_mask
-from speculators.models.components import BackboneInputs, BlockLayout
+from speculators.models.components import BackboneInputs, BackboneOutput, BlockLayout
 from speculators.models.dflash import DFlashSpeculatorConfig  # [DEEP_PROFILE]
 from speculators.models.dflash import deep_profile as dp
 from speculators.models.dflash.attention import create_anchor_block_mask_mod
@@ -78,6 +78,7 @@ else:
 
 @SpeculatorModel.register("dflash")
 class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
+    aux_outputs: ClassVar[tuple[str, ...]] = ()
     config_class: ClassVar[type[DFlashSpeculatorConfig]] = DFlashSpeculatorConfig  # type: ignore[misc]
     supports_gradient_checkpointing = True  # noqa: D003  # Qwen3DFlashDecoderLayer inherits GradientCheckpointingLayer
     _no_split_modules = ["Qwen3DFlashDecoderLayer"]
@@ -140,7 +141,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             config.transformer_layer_config.hidden_size,
             eps=config.transformer_layer_config.rms_norm_eps,  # type: ignore[arg-type]
         )
-        self.verifier_norm.weight.requires_grad = False
+        self.verifier_norm.requires_grad_(False)
         self.block_size = config.block_size
 
         # Sequence parallelism swaps every attention module onto the SDPA/Ulysses
@@ -443,6 +444,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             "per_position_loss_weight": per_position_loss_weight,
             "dpace_alpha": dpace_alpha,
             "fused_linear": fused_linear,
+            "fused_linear_grad_mode": kwargs.get("fused_linear_grad_mode", "auto"),
         }
         return dict(shared), dict(shared)
 
@@ -571,8 +573,14 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         self,
         verifier_last_hidden_states: torch.Tensor,  # [1, total_seq_len, hidden_size]
         block_positions: torch.Tensor,  # [num_blocks * block_size]
+        project: bool = True,
     ) -> torch.Tensor:  # [1, num_blocks * block_size, draft_vocab_size]
-        """Build verifier-logit targets for the selected draft block positions."""
+        """Build verifier-logit targets for the selected draft block positions.
+
+        With ``project=False`` the verifier head is not applied: the result is
+        the gathered post-norm verifier hidden states ``[1, N, H]``, which the
+        fused_linear loss projects per chunk.
+        """
         total_seq_len = verifier_last_hidden_states.shape[1]
 
         dp.begin("verifier_lm_head")  # [DEEP_PROFILE]
@@ -751,6 +759,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         materialize_logits: bool = True,
         *,
         fused_linear: bool = False,
+        fused_linear_grad_mode: str = "auto",
         correction_kwargs=None,
         loss_kwargs=None,
         **backbone_kwargs,
@@ -762,14 +771,18 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         hidden = self.backbone(*inputs, **backbone_kwargs)
         dp.begin("norm_lm_head")  # [DEEP_PROFILE]
         logits = (
-            self.lm_head(hidden) if materialize_logits and not fused_linear else hidden
+            self.lm_head(output.hidden)
+            if materialize_logits and not fused_linear
+            else output.hidden
         )
         dp.end("norm_lm_head")
         targets = self._build_targets(
-            verifier_last_hidden_states, layout.block_positions
+            verifier_last_hidden_states,
+            layout.block_positions,
+            project=not fused_linear,
         )
         correction = self.apply_training_correction(
-            hidden,
+            output,
             logits,
             targets,
             layout,
@@ -783,6 +796,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             layout,
             correction,
             fused_linear=fused_linear,
+            fused_linear_grad_mode=fused_linear_grad_mode,
             loss_config=loss_config,
             gamma=gamma,
             per_position_loss_weight=per_position_loss_weight,
@@ -792,7 +806,13 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         dp.end("forward")
         return None, loss, metrics
 
-    def apply_training_correction(self, *_args, **_kwargs):
+    def _backbone_kwargs(
+        self, _layout: BlockLayout, _input_ids: torch.Tensor, /
+    ) -> dict:
+        """Supply any extra backbone inputs that depend on the sampled blocks."""
+        return {}
+
+    def apply_training_correction(self, _output: BackboneOutput, /, *_args, **_kwargs):
         """Prepare algorithm-specific outputs for the training loss."""
         return None  # noqa: RET501 - plain DFlash has no correction output
 
@@ -804,6 +824,7 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
         correction,  # noqa: ARG002 - plain DFlash has no correction output
         *,
         fused_linear: bool = False,
+        fused_linear_grad_mode: str = "auto",
         loss_config: LossConfig | None,
         gamma: float,
         per_position_loss_weight: str,
@@ -818,12 +839,19 @@ class DFlashDraftModel(DraftVocabMixin, SpeculatorModel):
             "sample_from_anchor": self.config.sample_from_anchor,
         }
         if fused_linear:
+            # No [1, T, V] draft or target logits: both are projected per chunk.
+            # With the full vocab lm_head is the verifier head (loaded from it,
+            # frozen, never saved); passing that one weight for both enables
+            # fused_linear's shared-head delta form.
+            head = self.lm_head if self.use_draft_vocab else self.verifier_lm_head
             return compute_metrics_from_hidden(
                 logits,  # backbone hidden states in fused-linear mode
-                self.lm_head.weight,
-                targets,
+                head.weight,
+                targets,  # post-norm verifier hidden states (project=False)
                 layout.loss_mask,
                 self.block_size,
+                target_weight=self.verifier_lm_head.weight,
+                grad_mode=fused_linear_grad_mode,
                 **metric_kwargs,
             )
 
