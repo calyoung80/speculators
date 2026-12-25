@@ -533,7 +533,7 @@ class TrainerArgs(_Group):
     freeze_routed_experts: bool = Field(
         default=False,
         description="glm_mtp only: freeze the 288 routed experts (7.25B params, "
-        "82% of the head) with requires_grad_(False). No gradients, optimizer "
+        "82%% of the head) with requires_grad_(False). No gradients, optimizer "
         "state, or FSDP unsharded-grad buffers for them -- the biggest memory "
         "lever when the full 8.6B head does not fit on one device.",
     )
